@@ -118,7 +118,11 @@ def test_a_load_error_on_an_existing_local_path_fails(monkeypatch, tmp_path):
     monkeypatch.setenv("EMBED_MODEL", str(tmp_path))
     monkeypatch.setattr("embedder.app.SentenceTransformer", _failing_load)
     with pytest.raises(OSError, match="model.safetensors"):
-        _embed_reference_texts(monkeypatch)
+        try:
+            _embed_reference_texts(monkeypatch)
+        except pytest.skip.Exception as skip:
+            # A skip would escape pytest.raises and mark this test skipped, not failed.
+            pytest.fail(f"a load error on an existing local path was skipped: {skip}")
 
 
 @pytest.mark.parametrize("configured", [None, "missing-dir"])
