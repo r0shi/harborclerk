@@ -39,7 +39,7 @@ def test_a1_health_and_setup_status(admin: HarborClerk) -> None:
 
 
 def test_a2_login_sets_refresh_cookie_and_refresh_rotates(cfg, admin: HarborClerk) -> None:
-    fresh = HarborClerk(cfg.api_base, verify=not cfg.insecure)
+    fresh = HarborClerk(cfg.api_base, verify=cfg.verify)
     try:
         first = fresh.login(cfg.username, cfg.password)
         assert first["token_type"] == "bearer" and first["user"]["role"] == "admin"

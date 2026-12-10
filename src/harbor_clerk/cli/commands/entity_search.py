@@ -32,7 +32,7 @@ def run(args) -> int:
     if args.type:
         arguments["entity_type"] = args.type
 
-    cfg = resolve_config(url=args.url, api_key=args.api_key, insecure=args.insecure)
+    cfg = resolve_config(url=args.url, api_key=args.api_key, insecure=args.insecure, ca_cert=args.ca_cert)
     mode = resolve_mode(force_json=bool(args.json), fmt=args.format, isatty=sys.stdout.isatty())
     with McpHttpClient(cfg) as client:
         payload = client.call_tool("kb_entity_search", arguments)

@@ -11,6 +11,7 @@ import httpx
 
 from harbor_clerk.cli import __version__
 from harbor_clerk.cli.config import CliConfig
+from harbor_clerk.cli.tls import tls_verify
 
 ErrorKind = Literal["connection", "auth", "cli_disabled", "http", "protocol"]
 
@@ -31,11 +32,11 @@ class McpHttpClient:
 
     def __init__(self, config: CliConfig) -> None:
         self._config = config
-        verify = not config.insecure
         self._http = httpx.Client(
             base_url=config.url,
             timeout=httpx.Timeout(30.0, connect=10.0),
-            verify=verify,
+            # Loopback-only when insecure; resolve_config refused anything else before we got here (#665).
+            verify=tls_verify(config.url, insecure=config.insecure, ca_cert=config.ca_cert),
             # Follow redirects: the CLI posts to /mcp/, which current servers
             # answer directly, but a reverse proxy in front of one may still
             # redirect, and httpx's default (no follow) would surface that as a

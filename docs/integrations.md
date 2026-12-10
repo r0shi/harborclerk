@@ -201,7 +201,10 @@ public placeholder. Today that means:
 - Docker default: `https://localhost/t/YOUR_API_KEY`
 
 The macOS native gateway uses a self-signed certificate by default. The bundled
-CLI shim handles that by default; MCP clients that enforce system trust may
+CLI shim handles that by default for a loopback gateway hostname (it skips
+verification, which the CLI allows on loopback only; with any other hostname,
+set `HARBOR_CLERK_INSECURE_SKIP_VERIFY=0` and `HARBOR_CLERK_CA_CERT`, see
+[CLI Setup](#cli-setup)); MCP clients that enforce system trust may
 need a trusted certificate or a public HTTPS URL. Native Preferences also let
 operators set the gateway hostname, choose loopback / all interfaces / a
 detected Tailscale bind address, or point Caddy at certificate and private-key
@@ -233,6 +236,16 @@ export HARBOR_CLERK_API_KEY="YOUR_API_KEY"
 export HARBOR_CLERK_INSECURE_SKIP_VERIFY=1
 export PATH="$HOME/.local/bin:$PATH"
 ```
+
+`HARBOR_CLERK_INSECURE_SKIP_VERIFY=1` (or `--insecure`) skips certificate
+verification and is accepted only when `HARBOR_CLERK_URL` is a loopback host
+(`localhost`, `127.0.0.0/8`, `::1`); for any other host the CLI refuses it with
+a usage error, since the API key and every answer would cross an unverified
+connection. To reach a self-signed instance elsewhere, verify against its CA
+instead: `export HARBOR_CLERK_CA_CERT=/path/to/root.crt` (or `--ca-cert`). For
+Docker Compose's Caddy that is its local root CA:
+`docker compose cp gateway:/data/caddy/pki/authorities/local/root.crt ./caddy-root.crt`.
+The two settings are exclusive. With neither, the system trust store is used.
 
 4. Smoke test:
 

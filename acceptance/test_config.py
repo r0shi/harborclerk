@@ -180,3 +180,83 @@ def test_folder_path_in_instance_maps_to_the_container_side(tmp_path: Path) -> N
     )
     assert cfg.folder_path == tmp_path / "hc-acceptance-abc123"
     assert cfg.folder_path_in_instance == "/data/watch/hc-acceptance-abc123"
+
+
+# ── TLS (#665): HC_INSECURE is for a loopback instance only; HC_CA_CERT verifies ──
+
+
+def _tls_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, api_base: str, **values: str) -> None:
+    _env(
+        monkeypatch,
+        HC_API_BASE=api_base,
+        HC_USERNAME="a@b.c",
+        HC_PASSWORD="x",
+        HC_ACCEPTANCE_FOLDER_ROOT=str(tmp_path),
+        **values,
+    )
+
+
+@pytest.mark.parametrize(
+    "api_base", ["https://mini.local:8443", "https://192.168.1.10", "https://localhost.example.com"]
+)
+def test_insecure_is_refused_against_a_non_loopback_instance(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, api_base: str
+) -> None:
+    _tls_env(monkeypatch, tmp_path, api_base, HC_INSECURE="1")
+    with pytest.raises(pytest.fail.Exception, match="HC_INSECURE is refused.*loopback host only.*HC_CA_CERT"):
+        config.load_config()
+
+
+@pytest.mark.parametrize("api_base", ["https://localhost:8443", "https://127.0.0.1", "https://[::1]:8443"])
+def test_insecure_is_allowed_on_loopback(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, api_base: str) -> None:
+    _tls_env(monkeypatch, tmp_path, api_base, HC_INSECURE="1")
+    cfg = config.load_config()
+    assert cfg.insecure and cfg.verify is False
+
+
+def test_ca_cert_verifies_against_that_ca(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import ssl
+
+    import certifi
+
+    _tls_env(monkeypatch, tmp_path, "https://mini.local:8443", HC_CA_CERT=certifi.where())
+    cfg = config.load_config()
+    assert cfg.ca_cert == Path(certifi.where())
+    assert isinstance(cfg.verify, ssl.SSLContext) and cfg.verify.verify_mode == ssl.CERT_REQUIRED
+
+
+def test_ca_cert_and_insecure_are_exclusive(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import certifi
+
+    _tls_env(monkeypatch, tmp_path, "https://localhost:8443", HC_INSECURE="1", HC_CA_CERT=certifi.where())
+    with pytest.raises(pytest.fail.Exception, match="exclusive"):
+        config.load_config()
+
+
+def test_a_ca_cert_that_does_not_load_fails(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _tls_env(monkeypatch, tmp_path, "https://mini.local:8443", HC_CA_CERT=str(tmp_path / "missing.pem"))
+    with pytest.raises(pytest.fail.Exception, match="TLS settings refused"):
+        config.load_config()
+
+
+def test_non_loopback_without_insecure_verifies_as_before(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _tls_env(monkeypatch, tmp_path, "https://mini.local:8443")
+    assert config.load_config().verify is True
+
+
+def test_report_tools_refuse_insecure_off_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """report.py --probe / --verify-clean build their client from the same switches."""
+    from harbor_clerk.cli.tls import InsecureTLSRefused
+
+    _env(monkeypatch, HC_INSECURE="1")
+    with pytest.raises(InsecureTLSRefused):
+        config.tls_verify_from_env("https://mini.local:8443")
+    assert config.tls_verify_from_env("https://localhost:8443") is False
+
+
+def test_the_cli_subprocess_gets_the_ca_cert(tmp_path: Path) -> None:
+    from acceptance import access
+
+    env = access.cli_env("https://mini.local:8443", "hc_new", ca_cert=tmp_path / "root.crt")
+    assert env["HARBOR_CLERK_CA_CERT"] == str(tmp_path / "root.crt")
+    assert "HARBOR_CLERK_INSECURE_SKIP_VERIFY" not in env

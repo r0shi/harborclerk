@@ -29,6 +29,7 @@ def test_missing_api_key_raises(monkeypatch):
 
 
 def test_insecure_from_env(monkeypatch):
+    monkeypatch.delenv("HARBOR_CLERK_URL", raising=False)  # https://localhost: insecure is loopback-only
     monkeypatch.setenv("HARBOR_CLERK_INSECURE_SKIP_VERIFY", "true")
     monkeypatch.setenv("HARBOR_CLERK_API_KEY", "hc_test")
     cfg = resolve_config(url=None, api_key=None, insecure=False)
@@ -36,6 +37,7 @@ def test_insecure_from_env(monkeypatch):
 
 
 def test_insecure_flag(monkeypatch):
+    monkeypatch.delenv("HARBOR_CLERK_URL", raising=False)  # https://localhost: insecure is loopback-only
     monkeypatch.delenv("HARBOR_CLERK_INSECURE_SKIP_VERIFY", raising=False)
     monkeypatch.setenv("HARBOR_CLERK_API_KEY", "hc_test")
     cfg = resolve_config(url=None, api_key=None, insecure=True)

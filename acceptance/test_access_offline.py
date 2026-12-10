@@ -189,7 +189,9 @@ class _FakeCli:
         self.stuck_on = stuck_on
         self.calls = 0
 
-    def __call__(self, api_base: str, raw_key: str, *args: str, insecure: bool = False) -> _Result:
+    def __call__(
+        self, api_base: str, raw_key: str, *args: str, insecure: bool = False, ca_cert: Path | None = None
+    ) -> _Result:
         self.calls += 1
         if self.stuck_on is not None:
             return _Result(self.stuck_on)

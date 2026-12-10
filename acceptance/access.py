@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import ssl
 import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -51,7 +52,7 @@ EXIT_OK, EXIT_USAGE, EXIT_CONNECTION, EXIT_CLI_DISABLED, EXIT_AUTH, EXIT_HTTP = 
 # ── CLI ─────────────────────────────────────────────────────────────────────
 
 
-def cli_env(api_base: str, raw_key: str, *, insecure: bool = False) -> dict[str, str]:
+def cli_env(api_base: str, raw_key: str, *, insecure: bool = False, ca_cert: Path | None = None) -> dict[str, str]:
     """The environment the harbor-clerk CLI reads (src/harbor_clerk/cli/config.py)."""
     # HARBOR_CLERK_*: stale values from the shell would override ours. HC_*: the
     # suite's own settings, including the admin password, have no business in
@@ -62,6 +63,8 @@ def cli_env(api_base: str, raw_key: str, *, insecure: bool = False) -> dict[str,
     env["HARBOR_CLERK_API_KEY"] = raw_key
     if insecure:
         env["HARBOR_CLERK_INSECURE_SKIP_VERIFY"] = "1"
+    if ca_cert is not None:
+        env["HARBOR_CLERK_CA_CERT"] = str(ca_cert)
     return env
 
 
@@ -95,11 +98,18 @@ def cli_command(*args: str) -> list[str]:
     return ["uv", "run", "--frozen", "--no-sync", "harbor-clerk", *args, "--json"]
 
 
-def run_cli(api_base: str, raw_key: str, *args: str, insecure: bool = False, timeout_s: float = 120) -> CliResult:
+def run_cli(
+    api_base: str,
+    raw_key: str,
+    *args: str,
+    insecure: bool = False,
+    ca_cert: Path | None = None,
+    timeout_s: float = 120,
+) -> CliResult:
     proc = subprocess.run(
         cli_command(*args),
         cwd=REPO,
-        env=cli_env(api_base, raw_key, insecure=insecure),
+        env=cli_env(api_base, raw_key, insecure=insecure, ca_cert=ca_cert),
         capture_output=True,
         text=True,
         timeout=timeout_s,
@@ -320,7 +330,7 @@ def mcp_probe(
     raw_key: str,
     *,
     url_token: bool = False,
-    verify: bool = True,
+    verify: bool | ssl.SSLContext = True,
     transport: httpx.BaseTransport | None = None,
 ) -> int:
     """HTTP status of an MCP `initialize` with this key on one of the two auth

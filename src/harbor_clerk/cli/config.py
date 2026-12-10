@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+from harbor_clerk.cli.tls import tls_verify
+
 
 def _truthy(value: str | None) -> bool:
     return value is not None and value.strip().lower() in {"1", "true", "yes", "on"}
@@ -15,6 +17,7 @@ class CliConfig:
     url: str
     api_key: str
     insecure: bool
+    ca_cert: str | None = None
 
 
 def resolve_config(
@@ -22,17 +25,36 @@ def resolve_config(
     url: str | None,
     api_key: str | None,
     insecure: bool,
+    ca_cert: str | None = None,
 ) -> CliConfig:
-    """Resolve config from flags first, then env vars, then defaults."""
-    resolved_url = url or os.environ.get("HARBOR_CLERK_URL") or "https://localhost"
+    """Resolve config from flags first, then env vars, then defaults.
+
+    TLS (#665): skipping verification (``--insecure`` / ``HARBOR_CLERK_INSECURE_SKIP_VERIFY``)
+    is refused unless the URL is a loopback host; ``--ca-cert`` / ``HARBOR_CLERK_CA_CERT``
+    verifies against that CA instead, and the two are exclusive. Each raises ``ValueError``
+    here, before any request, as a missing CA file does.
+    """
+    resolved_url = (url or os.environ.get("HARBOR_CLERK_URL") or "https://localhost").rstrip("/")
     resolved_api_key = api_key or os.environ.get("HARBOR_CLERK_API_KEY")
     if not resolved_api_key:
         raise ValueError(
             "Missing API key. Set HARBOR_CLERK_API_KEY or pass --api-key. Generate a key in System Settings → API Keys."
         )
     resolved_insecure = insecure or _truthy(os.environ.get("HARBOR_CLERK_INSECURE_SKIP_VERIFY"))
+    resolved_ca_cert = ca_cert or os.environ.get("HARBOR_CLERK_CA_CERT", "").strip() or None
+    try:
+        tls_verify(
+            resolved_url,
+            insecure=resolved_insecure,
+            ca_cert=resolved_ca_cert,
+            insecure_name="--insecure (HARBOR_CLERK_INSECURE_SKIP_VERIFY)",
+            ca_cert_name="--ca-cert (HARBOR_CLERK_CA_CERT)",
+        )
+    except OSError as exc:
+        raise ValueError(f"Cannot load the CA certificate {resolved_ca_cert}: {exc}") from exc
     return CliConfig(
-        url=resolved_url.rstrip("/"),
+        url=resolved_url,
         api_key=resolved_api_key,
         insecure=resolved_insecure,
+        ca_cert=resolved_ca_cert,
     )

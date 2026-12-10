@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ssl
 import time
 from typing import Any
 
@@ -60,7 +61,7 @@ class HarborClerk:
         self,
         base_url: str,
         *,
-        verify: bool = True,
+        verify: bool | ssl.SSLContext = True,
         timeout: float = 60.0,
         bearer: str | None = None,
         transport: httpx.BaseTransport | None = None,

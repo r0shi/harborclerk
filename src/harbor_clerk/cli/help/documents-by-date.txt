@@ -30,7 +30,7 @@ OPTIONS
                                        tika.created_at, frontmatter.date,
                                        sidecar.date, ingest
   -l, --limit INT                    Max results (default: 10)
-  (Plus global flags: --url, --api-key, --insecure, --json, --format)
+  (Plus global flags: --url, --api-key, --insecure, --ca-cert, --json, --format)
 
 RETURNS (JSON)
   { "direction": "earliest",

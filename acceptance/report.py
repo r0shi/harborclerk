@@ -25,7 +25,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from acceptance.config import _flag
+from acceptance.config import tls_verify_from_env
 
 AREAS = [
     "Startup and onboarding",
@@ -251,7 +251,7 @@ def probe_instance(
     from acceptance.hc_client import HarborClerk
 
     username, password = os.environ.get("HC_USERNAME", ""), os.environ.get("HC_PASSWORD", "")
-    with HarborClerk(api_base, verify=not _flag("HC_INSECURE")) as client:
+    with HarborClerk(api_base, verify=tls_verify_from_env(api_base)) as client:
         health = client.health()
         build = build or health.get("build")
         version = version or health.get("version")
@@ -271,7 +271,7 @@ def verify_clean(api_base: str, run_id: str) -> list[str]:
     means clean. Needs HC_USERNAME/HC_PASSWORD, like --probe."""
     from acceptance.hc_client import HarborClerk
 
-    with HarborClerk(api_base, verify=not _flag("HC_INSECURE")) as client:
+    with HarborClerk(api_base, verify=tls_verify_from_env(api_base)) as client:
         client.login(os.environ["HC_USERNAME"], os.environ["HC_PASSWORD"])
         left: list[str] = []
         left += [
