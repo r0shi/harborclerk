@@ -5,7 +5,7 @@
 # MODEL_DIR/<name>. The <name> directories must match the paths the Swift
 # services load (EmbedderService.swift, RerankerService.swift) and the names
 # the Docker images use. snapshot_download writes real files into local_dir
-# (huggingface_hub 1.x has no symlink-into-cache mode), so the resulting tree
+# (huggingface_hub 1.x and 2.x have no symlink-into-cache mode), so the resulting tree
 # is safe to bundle into a relocatable .app.
 set -euo pipefail
 

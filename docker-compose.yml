@@ -286,7 +286,10 @@ services:
       - harbor-clerk
 
   tika:
-    image: apache/tika:latest
+    # The Tika macos/scripts/build-tika.sh bundles (TIKA_VERSION), plus the image's own revision.
+    # `:latest` moved to Tika 4, whose /tika answers 406 to the XHTML request heading extraction
+    # makes, so Docker documents silently lost their headings while the Mac app kept them.
+    image: apache/tika:3.3.0.0
     restart: unless-stopped
     networks:
       - harbor-clerk

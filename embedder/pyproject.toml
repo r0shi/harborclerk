@@ -2,15 +2,21 @@
 name = "harbor-clerk-embedder"
 version = "0.1.0"
 description = "Embedding model server for Harbor Clerk"
-# Capped below 3.15 until torch ships cp315 wheels: without the cap uv picks a
-# newer installed interpreter and the sync fails on torch (#931). Shipped
-# builds use 3.12 (macos/scripts/build-venv.sh, the Docker images).
+# Capped below 3.15 in step with the root pyproject.toml (#937): this project
+# alone has cp315 wheels for everything it locks (torch since 2.15), but the root
+# does not (hdbscan). Shipped builds use 3.12 (macos/scripts/build-venv.sh, the
+# Docker images).
 requires-python = ">=3.12,<3.15"
 dependencies = [
     "fastapi>=0.138.2",
     "uvicorn[standard]>=0.32.0",
-    "sentence-transformers>=3.3.0",
+    "sentence-transformers>=5.6.0",  # get_embedding_dimension (6.x deprecates the old name)
     "numpy>=1.26.0",
+    # Not imported by the service: the container healthchecks run
+    # `python -c "import httpx; ..."` in this venv (docker/reranker.Dockerfile,
+    # docker-compose.yml) and CI's container-scan job imports it. It used to
+    # arrive through huggingface-hub 1.x; 2.x moved to httpx2 and dropped it.
+    "httpx>=0.28.1",
 ]
 
 [project.optional-dependencies]
@@ -32,13 +38,17 @@ harbor-clerk-embedder = "embedder.app:main"
 harbor-clerk-reranker = "embedder.reranker:main"
 
 [tool.pytest.ini_options]
-# Registered ahead of use. Nothing applies this marker yet — and the
-# tests/test_embedder_granite.py that test_embedder_app.py's docstring points at
-# does not exist — but the root project uses the same name, and an unregistered
-# marker fails as a silent PytestUnknownMarkWarning rather than loudly.
+# tests/test_embedder_granite.py (the embedding regression check) carries it.
+# Opt-in: `uv run --extra test pytest -m requires_models`, with EMBED_MODEL
+# pointing at local weights.
 markers = [
     "requires_models: tests that load embedding model weights. Skipped in default CI.",
 ]
+
+[tool.uv]
+# Security floor for a transitive dependency (GHSA advisories fixed in 4.3.0;
+# this lock sat on 3.20.3, inside the affected range).
+constraint-dependencies = ["filelock>=4.3.0"]
 
 # NOTE: steering torch to the CPU wheel index on Linux would cut ~2.7 GB of
 # CUDA wheels from the `embedder` CI job, which stubs the model and never runs a

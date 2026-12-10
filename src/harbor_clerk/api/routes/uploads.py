@@ -45,7 +45,7 @@ router = APIRouter(tags=["uploads"])
 
 @router.post("/uploads", response_model=UploadResponse)
 async def upload_files(
-    files: list[UploadFile] = File(..., max_part_size=200 * 1024 * 1024),
+    files: list[UploadFile] = File(...),
     principal: Principal = Depends(require_human_user),
     session: AsyncSession = Depends(get_session),
 ):
@@ -485,7 +485,7 @@ async def get_upload_session(
 @router.post("/uploads/sessions/{session_id}/files", response_model=SessionFileUploadResponse)
 async def upload_file_to_session(
     session_id: str,
-    file: UploadFile = File(..., max_part_size=200 * 1024 * 1024),
+    file: UploadFile = File(...),
     source_path: str | None = Form(default=None),
     principal: Principal = Depends(require_human_user),
     db: AsyncSession = Depends(get_session),
