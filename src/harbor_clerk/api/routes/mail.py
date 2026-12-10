@@ -38,6 +38,12 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["mail"])
 
 
+def _stored_error(text: str | None) -> str | None:
+    """A stored ``last_error`` as a response carries it. The mail observer records ``describe_error`` of a
+    failed connect, and an OSError's message can name a host path; the reason stays, the path does not."""
+    return redact_path_tokens(text) if text else text
+
+
 def _account_to_response(a: MailAccount) -> MailAccountResponse:
     return MailAccountResponse(
         account_id=a.account_id,
@@ -47,7 +53,7 @@ def _account_to_response(a: MailAccount) -> MailAccountResponse:
         imap_port=a.imap_port,
         imap_username=a.imap_username,
         status=a.status,  # type: ignore[arg-type]
-        last_error=a.last_error,
+        last_error=_stored_error(a.last_error),
         last_connected_at=a.last_connected_at,
         created_at=a.created_at,
     )
@@ -212,7 +218,7 @@ def _label_to_response(lbl: WatchedLabel) -> WatchedLabelResponse:
         label_path=lbl.label_path,
         display_name=lbl.display_name,
         status=lbl.status,  # type: ignore[arg-type]
-        last_error=lbl.last_error,
+        last_error=_stored_error(lbl.last_error),
         last_synced_at=lbl.last_synced_at,
         last_uid_seen=lbl.last_uid_seen,
         uidvalidity=lbl.uidvalidity,

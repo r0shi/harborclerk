@@ -419,3 +419,30 @@ async def test_a_connection_failure_keeps_its_reason_without_the_path(client, ad
     assert resp.json()["success"] is False
     assert "Users/someone" not in resp.text and "Traceback" not in resp.text
     assert resp.json()["error"] == "connection failed: FileNotFoundError: [Errno 2] No such file or directory: [path]"
+
+
+async def test_a_stored_connect_error_is_listed_without_the_path(client, admin_user, admin_token, db_session):
+    """The mail observer stores describe_error of a failed connect in last_error; GET /api/mail/accounts
+    returns the reason with any host path redacted (CWE-209, review round 3)."""
+    body = {
+        "display_name": "stored-error",
+        "provider": "generic",
+        "imap_host": "imap.example.com",
+        "imap_port": 993,
+        "imap_username": "stored@example.com",
+        "app_password": "irrelevant",
+    }
+    account_id = (await client.post("/api/mail/accounts", json=body, headers=auth_header(admin_token))).json()[
+        "account_id"
+    ]
+    account = (
+        await db_session.execute(select(MailAccount).where(MailAccount.account_id == UUID(account_id)))
+    ).scalar_one()
+    # What mail_observer records for an IMAP connect that fails on a missing CA bundle.
+    account.last_error = "FileNotFoundError: [Errno 2] No such file or directory: '/Users/someone/certs/imap-ca.pem'"
+    await db_session.flush()
+
+    listed = await client.get("/api/mail/accounts", headers=auth_header(admin_token))
+    [row] = [a for a in listed.json() if a["account_id"] == account_id]
+    assert "Users/someone" not in listed.text
+    assert row["last_error"] == "FileNotFoundError: [Errno 2] No such file or directory: [path]"
