@@ -38,10 +38,18 @@ updates:
   # Actions in .github/workflows/. Without this entry they drifted until CI
   # logs warned that their Node 20 runtime was being forced onto Node 24.
   # Grouped so a week's action bumps land as one PR, not one per action.
+  #
+  # Supply-chain cooldown: a release is not proposed until it is 7 days old,
+  # long enough for a compromised or broken tag to be noticed and pulled. The
+  # workflows name full releases (`@v7.0.1`), never a floating major (`@v7`):
+  # a floating tag moves to each new release the day it ships, which would
+  # bypass this cooldown entirely.
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       github-actions:
         patterns: ["*"]
