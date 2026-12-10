@@ -81,13 +81,76 @@ def test_ca_cert_from_flag_and_env(monkeypatch):
     assert isinstance(ctx, ssl.SSLContext) and ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname
 
 
-def test_ca_cert_and_insecure_are_exclusive(monkeypatch):
-    with pytest.raises(ValueError, match="exclusive"):
-        resolve_config(url="https://localhost", api_key=None, insecure=True, ca_cert=certifi.where())
+# ── the CA is additive; insecure on loopback wins over it (review round 1) ──
+#
+# The macOS shim sets HARBOR_CLERK_CA_CERT to the gateway's root CA for every hostname, so a CA must never
+# break a host the default trust already accepts, nor a loopback --insecure the user asks for.
+
+
+@pytest.fixture
+def two_cas(tmp_path, monkeypatch):
+    """A "public" CA the default trust holds (via SSL_CERT_FILE, which httpx honours) and the gateway's own CA."""
+    from tests.cli.tls_fixtures import make_ca
+
+    public = make_ca(tmp_path, "public root")
+    gateway = make_ca(tmp_path, "gateway root")
+    monkeypatch.setenv("SSL_CERT_FILE", str(public.cert_path))
+    return public, gateway
+
+
+def test_a_ca_adds_to_the_default_trust(two_cas, tmp_path):
+    """Scenarios B and C: a host with a publicly trusted certificate still verifies with the gateway CA set,
+    and the gateway itself verifies too."""
+    from tests.cli.tls_fixtures import handshake_ok, server_context
+
+    public, gateway = two_cas
+    ctx = tls_verify("https://harbor.example.com", ca_cert=gateway.cert_path)
+    assert isinstance(ctx, ssl.SSLContext) and ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname
+    assert handshake_ok(ctx, server_context(public, tmp_path)), "a publicly trusted host must still verify"
+    assert handshake_ok(ctx, server_context(gateway, tmp_path)), "the gateway's own certificate verifies"
+
+
+def test_without_a_ca_the_gateway_is_not_trusted(two_cas, tmp_path):
+    """The control: the default trust alone does not accept the gateway, so the CA is what makes it verify."""
+    from tests.cli.tls_fixtures import handshake_ok, server_context
+
+    _public, gateway = two_cas
+    import httpx
+
+    assert not handshake_ok(httpx.create_ssl_context(), server_context(gateway, tmp_path))
+
+
+def test_scenario_b_a_shim_ca_with_a_public_host_resolves(monkeypatch, two_cas):
+    """A loopback shim's CA, then HARBOR_CLERK_URL pointed at a host with a public certificate: no refusal."""
+    _public, gateway = two_cas
+    monkeypatch.setenv("HARBOR_CLERK_CA_CERT", str(gateway.cert_path))
+    monkeypatch.setenv("HARBOR_CLERK_URL", "https://harbor.example.com")
+    cfg = resolve_config(url=None, api_key=None, insecure=False)
+    assert cfg.ca_cert == str(gateway.cert_path) and not cfg.insecure
+
+
+def test_scenario_a_and_c_loopback_insecure_wins_over_a_ca_with_a_note(monkeypatch, capsys, two_cas):
+    """The shim's CA plus a user's insecure for https://localhost:8443: it runs, unverified, and says so."""
+    _public, gateway = two_cas
+    monkeypatch.setenv("HARBOR_CLERK_CA_CERT", str(gateway.cert_path))
     monkeypatch.setenv("HARBOR_CLERK_INSECURE_SKIP_VERIFY", "1")
-    monkeypatch.setenv("HARBOR_CLERK_CA_CERT", certifi.where())
-    with pytest.raises(ValueError, match="exclusive"):
-        resolve_config(url="https://localhost", api_key=None, insecure=False)
+    cfg = resolve_config(url="https://localhost:8443", api_key=None, insecure=False)
+    assert tls_verify(cfg.url, insecure=cfg.insecure, ca_cert=cfg.ca_cert) is False
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1 and "is ignored" in err and "HARBOR_CLERK_CA_CERT" in err
+
+
+def test_insecure_off_loopback_is_still_refused_with_a_ca_set(monkeypatch, two_cas):
+    _public, gateway = two_cas
+    monkeypatch.setenv("HARBOR_CLERK_CA_CERT", str(gateway.cert_path))
+    with pytest.raises(InsecureTLSRefused):
+        resolve_config(url="https://harbor.example.com", api_key=None, insecure=True)
+
+
+def test_no_note_without_both(capsys):
+    resolve_config(url="https://localhost:8443", api_key=None, insecure=True)
+    resolve_config(url="https://hc.example.com", api_key=None, insecure=False, ca_cert=certifi.where())
+    assert capsys.readouterr().err == ""
 
 
 def test_a_ca_cert_that_does_not_load_is_a_usage_error(tmp_path):

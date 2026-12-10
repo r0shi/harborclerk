@@ -1932,6 +1932,7 @@ def main(argv: list[str] | None = None) -> int:
                                 url=mcp_url,
                                 bearer=hc.get_bearer_token,
                                 refresh_bearer=hc.refresh_bearer_token,
+                                verify=hc.verify,
                             )
                         text, _lang = _question_text(questions_by_corpus[u.corpus], u.question_id)
                         placeholder = find_unfilled_placeholder(text)

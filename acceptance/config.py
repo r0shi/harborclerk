@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import secrets
 import ssl
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,7 +19,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from harbor_clerk.cli.tls import tls_verify
+from harbor_clerk.cli.tls import ignored_ca_note, tls_verify
 
 # Wipe mode is refused on any instance holding more documents than this, even
 # with the disposable flag: a mistyped URL must not empty the wrong machine.
@@ -136,6 +137,9 @@ def load_config() -> AcceptanceConfig:
         tls_verify(api_base, insecure=insecure, ca_cert=ca_cert, **TLS_NAMES)
     except (OSError, ValueError) as exc:  # ValueError covers the loopback refusal; OSError a CA that will not load
         pytest.fail(f"TLS settings refused: {exc}")
+    note = ignored_ca_note(insecure, ca_cert, **TLS_NAMES)
+    if note:
+        print(note, file=sys.stderr)
 
     return AcceptanceConfig(
         api_base=api_base,

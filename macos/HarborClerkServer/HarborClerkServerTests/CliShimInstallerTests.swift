@@ -87,14 +87,6 @@ final class CliShimInstallerTests: XCTestCase {
         )
     }
 
-    func testShimContentAllowsSelfSignedGatewayByDefault() {
-        let content = CliShimInstaller.makeShimContent(bundleResources: "/x", defaultURL: "https://localhost:8443")
-        XCTAssertTrue(
-            content.contains(#"export HARBOR_CLERK_INSECURE_SKIP_VERIFY="${HARBOR_CLERK_INSECURE_SKIP_VERIFY:-1}""#),
-            "The native gateway uses a local self-signed cert, so the shim must default the CLI to skip TLS verification while still allowing user override"
-        )
-    }
-
     func testExtractEmbeddedDefaultUrlRoundTrip() {
         let content = CliShimInstaller.makeShimContent(bundleResources: "/x", defaultURL: "https://localhost:8443")
         XCTAssertEqual(CliShimInstaller.extractEmbeddedDefaultURL(from: content), "https://localhost:8443")
@@ -243,65 +235,128 @@ final class CliShimInstallerTests: XCTestCase {
                        "Shim file must be gone after removal")
     }
 
-    // MARK: - TLS: skip verification for a loopback gateway hostname only (#665)
+    // MARK: - TLS: the shim never skips verification; it adds the gateway's CA (#665)
 
-    private let insecureLine = #"export HARBOR_CLERK_INSECURE_SKIP_VERIFY="${HARBOR_CLERK_INSECURE_SKIP_VERIFY:-1}""#
     private let rootCA = "/Users/x/Library/Application Support/Harbor Clerk/caddy-data/caddy/pki/authorities/local/root.crt"
 
-    /// The same decision as the CLI's `is_loopback_url` (src/harbor_clerk/cli/tls.py): the shim must not default to
-    /// skipping verification where the CLI would refuse it.
-    func testLoopbackHostsMatchTheCli() {
-        for host in ["localhost", "LOCALHOST", "127.0.0.1", "127.1.2.3", "127.255.255.255", "::1", "[::1]", "0:0:0:0:0:0:0:1"] {
-            XCTAssertTrue(CliShimInstaller.isLoopbackHost(host), "\(host) is loopback")
-        }
-        for host in [
-            "localhost.example.com", "127.0.0.1.example.com", "mymac.tailnet.ts.net", "harbor.local",
-            "192.168.1.10", "10.0.0.5", "0.0.0.0", "128.0.0.1", "::2", "::", "127.1", "", "[::2]",
-        ] {
-            XCTAssertFalse(CliShimInstaller.isLoopbackHost(host), "\(host) is not loopback")
+    func testShimNeverSkipsVerification() {
+        for url in ["https://localhost:8443", "https://[::1]:8443", "https://mymac.tailnet.ts.net:8443"] {
+            for ca in [rootCA, nil] as [String?] {
+                let content = CliShimInstaller.makeShimContent(bundleResources: "/x", defaultURL: url, gatewayRootCA: ca)
+                XCTAssertFalse(content.contains("HARBOR_CLERK_INSECURE_SKIP_VERIFY"),
+                               "\(url): the CLI refuses insecure off loopback, and the user may point the CLI anywhere")
+            }
         }
     }
 
-    func testHostOfGatewayUrls() {
-        XCTAssertEqual(CliShimInstaller.host(ofURL: "https://localhost:8443"), "localhost")
-        XCTAssertEqual(CliShimInstaller.host(ofURL: "https://mymac.tailnet.ts.net:8443"), "mymac.tailnet.ts.net")
-        XCTAssertTrue(CliShimInstaller.isLoopbackHost(CliShimInstaller.host(ofURL: "https://[::1]:8443") ?? ""))
-        XCTAssertNil(CliShimInstaller.host(ofURL: "not a url"))
-    }
-
-    func testLoopbackGatewaySkipsVerificationByDefault() {
-        for url in ["https://localhost:8443", "https://127.0.0.1:8443", "https://[::1]:8443"] {
-            let content = CliShimInstaller.makeShimContent(bundleResources: "/x", defaultURL: url, gatewayRootCA: rootCA)
-            XCTAssertTrue(content.contains(insecureLine), "\(url): a loopback gateway keeps the insecure default")
-            XCTAssertFalse(content.contains("HARBOR_CLERK_CA_CERT"), "\(url): no CA line on loopback")
-        }
-    }
-
-    func testNonLoopbackGatewayVerifiesAgainstCaddysRootCA() {
-        let content = CliShimInstaller.makeShimContent(
-            bundleResources: "/x", defaultURL: "https://mymac.tailnet.ts.net:8443", gatewayRootCA: rootCA
-        )
-        XCTAssertFalse(content.contains("HARBOR_CLERK_INSECURE_SKIP_VERIFY"),
-                       "The CLI refuses to skip verification off loopback; the shim must not ask it to")
+    func testShimSetsTheGatewayCAForEveryHostname() {
         let caLine = #"if [ -z "${HARBOR_CLERK_CA_CERT:-}" ] && [ -f ""# + rootCA
             + #"" ]; then export HARBOR_CLERK_CA_CERT=""# + rootCA + #""; fi"#
-        XCTAssertTrue(content.contains(caLine),
-                      "The shim must point the CLI at Caddy's root CA when it exists, yielding to the user's own setting")
+        for url in ["https://localhost:8443", "https://mymac.tailnet.ts.net:8443"] {
+            let content = CliShimInstaller.makeShimContent(bundleResources: "/x", defaultURL: url, gatewayRootCA: rootCA)
+            XCTAssertTrue(content.contains(caLine), "\(url): the CLI adds this CA to its default trust")
+        }
     }
 
-    func testNonLoopbackGatewayWithOperatorCertificateUsesTheSystemTrustStore() {
+    func testOperatorCertificateLeavesTheDefaultTrust() {
         let content = CliShimInstaller.makeShimContent(
             bundleResources: "/x", defaultURL: "https://harbor.example.com:8443", gatewayRootCA: nil
         )
-        XCTAssertFalse(content.contains("HARBOR_CLERK_INSECURE_SKIP_VERIFY"))
         XCTAssertFalse(content.contains("export HARBOR_CLERK_CA_CERT"))
-        XCTAssertTrue(content.contains("system trust store"))
+        XCTAssertTrue(content.contains("default trust store"))
     }
 
     func testGatewayRootCAPathIsWhereCaddyKeepsItsLocalRoot() {
         let dataDir = URL(fileURLWithPath: "/Users/x/Library/Application Support/Harbor Clerk")
         XCTAssertEqual(CliShimInstaller.gatewayRootCAPath(dataDir: dataDir), rootCA,
                        "GatewayService runs Caddy with XDG_DATA_HOME=<dataDir>/caddy-data")
+    }
+
+    /// Runs the shim's TLS line under /bin/sh with `environment`, and returns what HARBOR_CLERK_CA_CERT ends up as.
+    private func caCertAfterTLSLine(rootCA: String, environment: [String: String]) throws -> String {
+        let script = tempDir.appendingPathComponent("tls-line.sh")
+        let body = CliShimInstaller.tlsLines(gatewayRootCA: rootCA) + "\nprintf '%s' \"${HARBOR_CLERK_CA_CERT:-}\"\n"
+        try body.write(to: script, atomically: true, encoding: .utf8)
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = [script.path]
+        proc.environment = environment
+        let out = Pipe()
+        proc.standardOutput = out
+        let exited = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in exited.signal() }
+        try proc.run()
+        if exited.wait(timeout: .now() + 10) == .timedOut {
+            proc.terminate()
+            XCTFail("/bin/sh did not finish in 10 s")
+            return ""
+        }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    func testTheTLSLineSetsTheCAOnlyWhenTheFileExistsAndYieldsToTheUser() throws {
+        let present = tempDir.appendingPathComponent("caddy root.crt")  // a space, as in "Application Support"
+        try "not a real certificate".write(to: present, atomically: true, encoding: .utf8)
+        let absent = tempDir.appendingPathComponent("missing.crt").path
+
+        XCTAssertEqual(try caCertAfterTLSLine(rootCA: present.path, environment: ["PATH": "/usr/bin:/bin"]), present.path,
+                       "the shim points the CLI at the gateway's root CA")
+        XCTAssertEqual(
+            try caCertAfterTLSLine(rootCA: present.path, environment: ["PATH": "/usr/bin:/bin", "HARBOR_CLERK_CA_CERT": "/mine.pem"]),
+            "/mine.pem", "the user's own HARBOR_CLERK_CA_CERT wins"
+        )
+        XCTAssertEqual(try caCertAfterTLSLine(rootCA: absent, environment: ["PATH": "/usr/bin:/bin"]), "",
+                       "no CA file yet (Caddy has not run): the default trust, not a path that cannot load")
+    }
+
+    // MARK: - currentStatus: the whole script must match what install() writes
+
+    private func writeShim(_ content: String) throws -> URL {
+        try content.write(to: fakeShimPath, atomically: true, encoding: .utf8)
+        return fakeShimPath
+    }
+
+    func testCurrentScriptIsInstalled() throws {
+        let content = CliShimInstaller.makeShimContent(bundleResources: "/b", defaultURL: "https://localhost:8443", gatewayRootCA: rootCA)
+        let url = try writeShim(content)
+        XCTAssertEqual(
+            CliShimInstaller.status(ofShimAt: url, currentBundle: "/b", currentDefaultURL: "https://localhost:8443", gatewayRootCA: rootCA),
+            .installed(path: url.path)
+        )
+    }
+
+    func testAScriptThatInjectsInsecureIsOutdated() throws {
+        // What install() wrote before #665: same bundle and URL, but it skips verification for whatever host.
+        let current = CliShimInstaller.makeShimContent(bundleResources: "/b", defaultURL: "https://localhost:8443", gatewayRootCA: rootCA)
+        let old = current.replacingOccurrences(
+            of: CliShimInstaller.tlsLines(gatewayRootCA: rootCA),
+            with: #"export HARBOR_CLERK_INSECURE_SKIP_VERIFY="${HARBOR_CLERK_INSECURE_SKIP_VERIFY:-1}""#
+        )
+        XCTAssertNotEqual(old, current)
+        let url = try writeShim(old)
+        XCTAssertEqual(
+            CliShimInstaller.status(ofShimAt: url, currentBundle: "/b", currentDefaultURL: "https://localhost:8443", gatewayRootCA: rootCA),
+            .installedOutdated(path: url.path, currentBundle: "/b"),
+            "Preferences must offer Re-install"
+        )
+    }
+
+    func testAChangedCertificateModeMakesTheScriptOutdated() throws {
+        let content = CliShimInstaller.makeShimContent(bundleResources: "/b", defaultURL: "https://localhost:8443", gatewayRootCA: rootCA)
+        let url = try writeShim(content)
+        XCTAssertEqual(
+            CliShimInstaller.status(ofShimAt: url, currentBundle: "/b", currentDefaultURL: "https://localhost:8443", gatewayRootCA: nil),
+            .installedOutdated(path: url.path, currentBundle: "/b")
+        )
+    }
+
+    func testAForeignScriptIsNotOurs() throws {
+        let url = try writeShim("#!/bin/sh\n# installed by homebrew\nexec /usr/local/bin/real-hc \"$@\"\n")
+        XCTAssertEqual(
+            CliShimInstaller.status(ofShimAt: url, currentBundle: "/b", currentDefaultURL: "https://localhost:8443", gatewayRootCA: rootCA),
+            .notInstalled
+        )
     }
 
     // MARK: - shimPath is in ~/.local/bin

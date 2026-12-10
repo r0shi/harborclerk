@@ -200,16 +200,16 @@ public placeholder. Today that means:
 - macOS native app: `https://localhost:8443/t/YOUR_API_KEY`
 - Docker default: `https://localhost/t/YOUR_API_KEY`
 
-The macOS native gateway uses a self-signed certificate by default. The bundled
-CLI shim handles that: for a loopback gateway hostname (`localhost`,
-`127.0.0.0/8`, `::1`) it skips verification, which the CLI allows on loopback
-only; for any other hostname it points `HARBOR_CLERK_CA_CERT` at the gateway's
-own root CA (`~/Library/Application Support/Harbor Clerk/caddy-data/caddy/pki/authorities/local/root.crt`)
-when the gateway signs its own certificate, and otherwise leaves verification to
-the system trust store (a certificate you supply). A shim installed before this
-rule shows **Re-install** in Preferences; until it is re-installed, a CLI
-pointed at a non-loopback hostname refuses to run and says which variable to
-set (see [CLI Setup](#cli-setup)). MCP clients that enforce system trust may
+The macOS native gateway uses a certificate signed by its own local root CA by
+default. The bundled CLI shim handles that without skipping verification: it
+points `HARBOR_CLERK_CA_CERT` at that root
+(`~/Library/Application Support/Harbor Clerk/caddy-data/caddy/pki/authorities/local/root.crt`)
+once the gateway has created it, and the CLI trusts it in addition to its
+default trust, so the same shim also reaches a host with a public certificate.
+With a certificate you supply, the shim sets nothing and the default trust
+applies. A shim installed before this showed **Re-install** in Preferences; an
+old one injects `HARBOR_CLERK_INSECURE_SKIP_VERIFY=1`, which the CLI refuses for
+a host that is not loopback. MCP clients that enforce system trust may
 need a trusted certificate or a public HTTPS URL. Native Preferences also let
 operators set the gateway hostname, choose loopback / all interfaces / a
 detected Tailscale bind address, or point Caddy at certificate and private-key
@@ -233,24 +233,31 @@ Use the CLI for shell-first agent harnesses.
    restart the API service.
 2. Install the CLI shim from the same preferences panel if running the macOS
    native app.
-3. Export connection settings in the shell where the agent runs:
+3. Export connection settings in the shell where the agent runs. With the
+   shim, the gateway URL and its CA are already set:
 
 ```bash
-export HARBOR_CLERK_URL="https://localhost:8443"
 export HARBOR_CLERK_API_KEY="YOUR_API_KEY"
-export HARBOR_CLERK_INSECURE_SKIP_VERIFY=1
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-`HARBOR_CLERK_INSECURE_SKIP_VERIFY=1` (or `--insecure`) skips certificate
-verification and is accepted only when `HARBOR_CLERK_URL` is a loopback host
-(`localhost`, `127.0.0.0/8`, `::1`); for any other host the CLI refuses it with
-a usage error, since the API key and every answer would cross an unverified
-connection. To reach a self-signed instance elsewhere, verify against its CA
-instead: `export HARBOR_CLERK_CA_CERT=/path/to/root.crt` (or `--ca-cert`). For
-Docker Compose's Caddy that is its local root CA:
-`docker compose cp gateway:/data/caddy/pki/authorities/local/root.crt ./caddy-root.crt`.
-The two settings are exclusive. With neither, the system trust store is used.
+Without the shim (Docker Compose, another machine), name the URL and the CA that
+signed its certificate. The CA is added to the default trust, never used instead
+of it:
+
+```bash
+export HARBOR_CLERK_URL="https://localhost"
+export HARBOR_CLERK_CA_CERT="$PWD/caddy-root.crt"   # docker compose cp gateway:/data/caddy/pki/authorities/local/root.crt ./caddy-root.crt
+export HARBOR_CLERK_API_KEY="YOUR_API_KEY"
+```
+
+The certificate names the gateway's hostname, so `HARBOR_CLERK_URL` must use it.
+`HARBOR_CLERK_INSECURE_SKIP_VERIFY=1` (or `--insecure`) skips verification and is
+accepted only when `HARBOR_CLERK_URL` is a loopback host (`localhost`,
+`127.0.0.0/8`, `::1`); for any other host the CLI refuses it with a usage error,
+since the API key and every answer would cross an unverified connection. On
+loopback it wins over `HARBOR_CLERK_CA_CERT`, which the CLI then ignores with a
+one-line note.
 
 4. Smoke test:
 

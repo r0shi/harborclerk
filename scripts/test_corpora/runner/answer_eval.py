@@ -285,7 +285,7 @@ def _live_capture_fn(
     That path needs admin auth (HC_USERNAME + HC_PASSWORD) because the
     PUT /chat/models/{id}/activate endpoint is admin-only.
     """
-    from scripts.test_corpora.runner.client import HarborClerkClient, SyncMcpSession
+    from scripts.test_corpora.runner.client import HarborClerkClient, SyncMcpSession, tls_verify
     from scripts.test_corpora.runner.providers import make_provider
     from scripts.test_corpora.runner.providers.factory import model_is_cloud
 
@@ -293,7 +293,11 @@ def _live_capture_fn(
         mcp_url = os.environ.get("HC_MCP_URL") or f"{api_base}/mcp/mcp"
         token = os.environ.get("HC_API_KEY")
         if token:
-            mcp = SyncMcpSession(url=mcp_url, headers={"Authorization": f"Bearer {token}"})
+            mcp = SyncMcpSession(
+                url=mcp_url,
+                headers={"Authorization": f"Bearer {token}"},
+                verify=tls_verify(api_base, insecure=insecure, ca_cert=ca_cert),
+            )
         else:
             user, password = os.environ.get("HC_USERNAME"), os.environ.get("HC_PASSWORD")
             if not (user and password):
@@ -310,7 +314,9 @@ def _live_capture_fn(
                 "paths (an API key sees the agent view; see src/harbor_clerk/AGENTS.md, Paths over MCP)"
             )
             # A login token lasts 30 minutes; the session asks for the current one and re-logs in on a 401 (#681).
-            mcp = SyncMcpSession(url=mcp_url, bearer=hc.get_bearer_token, refresh_bearer=hc.refresh_bearer_token)
+            mcp = SyncMcpSession(
+                url=mcp_url, bearer=hc.get_bearer_token, refresh_bearer=hc.refresh_bearer_token, verify=hc.verify
+            )
         provider = make_provider(model, mcp_session=mcp, spend_kind="candidate_answer")
     else:
         # Local-model path — needs admin auth for PUT /chat/models/{id}/activate.

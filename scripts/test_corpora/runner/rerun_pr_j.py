@@ -142,12 +142,16 @@ def _make_mcp_session(*, api_base: str, insecure: bool, ca_cert: Path | None = N
     HC_PASSWORD via HarborClerkClient.login(). Imported lazily so unit tests
     can run without the MCP stack.
     """
-    from scripts.test_corpora.runner.client import HarborClerkClient, SyncMcpSession
+    from scripts.test_corpora.runner.client import HarborClerkClient, SyncMcpSession, tls_verify
 
     mcp_url = os.environ.get("HC_MCP_URL") or f"{api_base}/mcp/mcp"
     token = os.environ.get("HC_API_KEY")
     if token:
-        return SyncMcpSession(url=mcp_url, headers={"Authorization": f"Bearer {token}"})
+        return SyncMcpSession(
+            url=mcp_url,
+            headers={"Authorization": f"Bearer {token}"},
+            verify=tls_verify(api_base, insecure=insecure, ca_cert=ca_cert),
+        )
     user, password = os.environ.get("HC_USERNAME"), os.environ.get("HC_PASSWORD")
     if not (user and password):
         raise RuntimeError(
@@ -156,7 +160,9 @@ def _make_mcp_session(*, api_base: str, insecure: bool, ca_cert: Path | None = N
     hc = HarborClerkClient(api_base, insecure=insecure, ca_cert=ca_cert)
     hc.login(user, password)
     # A login token lasts 30 minutes; the session asks for the current one and re-logs in on a 401 (#681).
-    return SyncMcpSession(url=mcp_url, bearer=hc.get_bearer_token, refresh_bearer=hc.refresh_bearer_token)
+    return SyncMcpSession(
+        url=mcp_url, bearer=hc.get_bearer_token, refresh_bearer=hc.refresh_bearer_token, verify=hc.verify
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

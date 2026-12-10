@@ -225,12 +225,51 @@ def test_ca_cert_verifies_against_that_ca(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert isinstance(cfg.verify, ssl.SSLContext) and cfg.verify.verify_mode == ssl.CERT_REQUIRED
 
 
-def test_ca_cert_and_insecure_are_exclusive(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_loopback_insecure_wins_over_a_ca_with_a_note(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     import certifi
 
     _tls_env(monkeypatch, tmp_path, "https://localhost:8443", HC_INSECURE="1", HC_CA_CERT=certifi.where())
-    with pytest.raises(pytest.fail.Exception, match="exclusive"):
-        config.load_config()
+    cfg = config.load_config()
+    assert cfg.verify is False
+    assert "HC_CA_CERT" in capsys.readouterr().err
+
+
+def test_a_ca_adds_to_the_default_trust(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """HC_CA_CERT is trusted on top of the default trust, never instead of it."""
+    import certifi
+    import httpx
+
+    _tls_env(monkeypatch, tmp_path, "https://mini.local:8443", HC_CA_CERT=certifi.where())
+    default = httpx.create_ssl_context().cert_store_stats()["x509_ca"]
+    assert config.load_config().verify.cert_store_stats()["x509_ca"] >= default > 0
+
+
+def test_mcp_sessions_get_the_suites_verify(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """HC_CA_CERT / HC_INSECURE reach the MCP connection, not only the REST clients."""
+    import types
+
+    import httpx
+
+    from acceptance import conftest, hc_client
+    from acceptance.hc_client import McpSession
+
+    _tls_env(monkeypatch, tmp_path, "https://localhost:8443", HC_INSECURE="1")
+    cfg = config.load_config()
+    factory = conftest.mcp.__wrapped__(cfg)
+    built: list[dict] = []
+
+    def _recording_client(*args, **kwargs):
+        built.append(kwargs)
+        return httpx.AsyncClient(*args, **kwargs)
+
+    monkeypatch.setattr(hc_client, "httpx", types.SimpleNamespace(AsyncClient=_recording_client, Timeout=httpx.Timeout))
+    for session in (factory.bearer("hc_x"), factory.url_token("hc_x")):
+        assert isinstance(session, McpSession)
+        session._connect()  # the installed mcp takes the client this builds (streamable_http_client)
+        assert built and built[-1]["verify"] is False, built
+        built.clear()
 
 
 def test_a_ca_cert_that_does_not_load_fails(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

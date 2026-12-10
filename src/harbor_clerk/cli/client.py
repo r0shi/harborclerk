@@ -31,10 +31,11 @@ class McpClientError(Exception):
 # What a certificate the CLI could not verify needs from the operator (#665): the CA, not skipping the check.
 CERTIFICATE_HINT = (
     "The server's TLS certificate could not be verified. Point HARBOR_CLERK_CA_CERT (or --ca-cert) at the CA "
-    "that signed it: for the Harbor Clerk Server gateway, ~/Library/Application Support/Harbor Clerk/caddy-data/"
-    "caddy/pki/authorities/local/root.crt (re-installing the CLI from Preferences sets it); for Docker Compose, "
-    "Caddy's root CA (see docs/integrations.md). Skipping verification (HARBOR_CLERK_INSECURE_SKIP_VERIFY) is "
-    "allowed for a loopback host only."
+    "that signed it, which the CLI adds to its default trust: for the Harbor Clerk Server gateway, "
+    "~/Library/Application Support/Harbor Clerk/caddy-data/caddy/pki/authorities/local/root.crt (the CLI shim "
+    "sets it; re-install it from Preferences if it is older); for Docker Compose, Caddy's root CA (see "
+    "docs/integrations.md). HARBOR_CLERK_URL must use the hostname the certificate names. Skipping "
+    "verification (HARBOR_CLERK_INSECURE_SKIP_VERIFY) is allowed for a loopback host only."
 )
 
 

@@ -73,9 +73,68 @@ def test_ca_cert_that_does_not_exist_fails_loudly(tmp_path):
         tls_verify("https://hc.example.com", ca_cert=tmp_path / "missing.pem")
 
 
-def test_insecure_and_ca_cert_are_exclusive():
-    with pytest.raises(ValueError, match="exclusive"):
-        tls_verify("https://localhost", insecure=True, ca_cert=certifi.where())
+def test_loopback_insecure_wins_over_a_ca():
+    assert tls_verify("https://localhost", insecure=True, ca_cert=certifi.where()) is False
+
+
+def test_insecure_off_loopback_is_refused_even_with_a_ca():
+    with pytest.raises(InsecureTLSRefused):
+        tls_verify("https://hc.example.com", insecure=True, ca_cert=certifi.where())
+
+
+def test_a_ca_adds_to_the_default_trust(tmp_path, monkeypatch):
+    """--ca-cert is trusted on top of the default trust (what verify=True uses), never instead of it: a CA-only
+    context would refuse every publicly trusted host."""
+    import httpx
+
+    one_root = tmp_path / "one-root.pem"
+    first_pem = certifi.contents().split("-----END CERTIFICATE-----")[0] + "-----END CERTIFICATE-----\n"
+    one_root.write_text(first_pem)
+    default = httpx.create_ssl_context().cert_store_stats()["x509_ca"]
+    ctx = tls_verify("https://hc.example.com", ca_cert=one_root)
+    assert default > 1
+    assert ctx.cert_store_stats()["x509_ca"] == default, "the default roots are all still there"
+
+
+def test_the_sweep_notes_that_insecure_ignores_the_ca(capsys):
+    from scripts.test_corpora.runner import client, sweep
+
+    parser = sweep.make_parser()
+    argv = ["--run-id", "t", "--api-base", "https://127.0.0.1:8443", "--insecure", "--ca-cert", certifi.where()]
+    client.check_tls_arguments(parser, parser.parse_args(argv))
+    assert "is ignored" in capsys.readouterr().err
+
+
+def test_mcp_sessions_get_the_clients_verify(monkeypatch):
+    """The MCP connection checks the certificate the way the REST client does (--ca-cert, --insecure)."""
+    import types
+
+    import httpx
+
+    from scripts.test_corpora.runner import client
+    from scripts.test_corpora.runner.client import SyncMcpSession
+
+    built: list[dict] = []
+
+    def _recording_client(*args, **kwargs):
+        built.append(kwargs)
+        return httpx.AsyncClient(*args, **kwargs)
+
+    marker = tls_verify("https://hc.example.com", ca_cert=certifi.where())
+    monkeypatch.setattr(
+        client, "httpx", types.SimpleNamespace(AsyncClient=_recording_client, Timeout=httpx.Timeout, Auth=httpx.Auth)
+    )
+    session = SyncMcpSession(url="https://hc.example.com/mcp/mcp", verify=marker)
+    session._http_client_factory()(headers={"a": "b"}, timeout=httpx.Timeout(5.0))
+    assert built[-1]["verify"] is marker
+    session = SyncMcpSession(url="https://localhost/mcp/mcp", verify=False)
+    session._http_client_factory()()
+    assert built[-1]["verify"] is False
+
+
+def test_the_rest_client_exposes_its_verify_for_the_mcp_session():
+    hc = HarborClerkClient("https://localhost", insecure=True)
+    assert hc.verify is False
 
 
 # ── the command lines refuse before anything runs ──

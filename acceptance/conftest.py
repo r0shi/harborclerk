@@ -419,10 +419,10 @@ def mcp(cfg: AcceptanceConfig):
     class _Factory:
         @staticmethod
         def bearer(raw_key: str) -> McpSession:
-            return McpSession.bearer(cfg.api_base, raw_key)
+            return McpSession.bearer(cfg.api_base, raw_key, verify=cfg.verify)
 
         @staticmethod
         def url_token(raw_key: str) -> McpSession:
-            return McpSession.url_token(cfg.api_base, raw_key)
+            return McpSession.url_token(cfg.api_base, raw_key, verify=cfg.verify)
 
     return _Factory()

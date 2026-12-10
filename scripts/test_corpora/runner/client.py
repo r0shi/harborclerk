@@ -16,6 +16,7 @@ import ipaddress
 import json
 import logging
 import ssl
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -229,13 +230,16 @@ class SyncMcpSession:
         *,
         bearer: Callable[[], str | None] | None = None,
         refresh_bearer: Callable[[], str | None] | None = None,
+        verify: bool | ssl.SSLContext = True,
     ) -> None:
         """``headers`` are sent as given. ``bearer`` is asked for the token before every call, so a session that
         outlives an access token (30 minutes) sends the one the REST client holds now, not the one it held when
         the session was opened (#681). ``refresh_bearer`` is called once when a call is refused with 401, and the
         call is repeated with the token it returns; the MCP call is often the first request after an expiry, so
-        the REST client's own re-login has not happened yet."""
+        the REST client's own re-login has not happened yet. ``verify`` is what the REST client was given
+        (``tls_verify``): the MCP connection checks the certificate the same way, a ``--ca-cert`` included."""
         self._url = url
+        self._verify = verify
         self._headers = headers or {}
         self._timeout = timeout
         self._bearer = bearer
@@ -251,6 +255,24 @@ class SyncMcpSession:
 
     # ── async internals ──
 
+    def _http_client_factory(self) -> Callable[..., httpx.AsyncClient]:
+        """The transport's ``httpx_client_factory``: its own defaults, plus this session's ``verify``."""
+        verify = self._verify
+
+        def factory(
+            headers: dict[str, str] | None = None,
+            timeout: httpx.Timeout | None = None,
+            auth: httpx.Auth | None = None,
+        ) -> httpx.AsyncClient:
+            return httpx.AsyncClient(
+                headers=headers,
+                timeout=timeout if timeout is not None else httpx.Timeout(30.0, read=300.0),
+                auth=auth,
+                verify=verify,
+            )
+
+        return factory
+
     async def _list_tools_async(self, headers: dict[str, str]) -> list[Any]:
         from mcp import ClientSession
         from mcp.client.streamable_http import streamablehttp_client
@@ -260,6 +282,7 @@ class SyncMcpSession:
                 self._url,
                 headers=headers,
                 timeout=self._timeout,
+                httpx_client_factory=self._http_client_factory(),
             ) as (read, write, _),
             ClientSession(read, write) as session,
         ):
@@ -276,6 +299,7 @@ class SyncMcpSession:
                 self._url,
                 headers=headers,
                 timeout=self._timeout,
+                httpx_client_factory=self._http_client_factory(),
             ) as (read, write, _),
             ClientSession(read, write) as session,
         ):
@@ -338,16 +362,21 @@ def is_loopback_url(url: str) -> bool:
         return False
 
 
+def trust_with_ca(ca_cert: str | Path) -> ssl.SSLContext:
+    """The default trust httpx gives ``verify=True`` (certifi, or ``SSL_CERT_FILE``/``SSL_CERT_DIR``), plus
+    ``ca_cert``: the CA adds to it, so it never breaks a publicly trusted host. ``OSError`` if it does not load."""
+    context = httpx.create_ssl_context()
+    context.load_verify_locations(cafile=str(ca_cert))
+    return context
+
+
 def tls_verify(api_base: str, *, insecure: bool = False, ca_cert: str | Path | None = None) -> bool | ssl.SSLContext:
     """The ``verify`` the client gives httpx for ``api_base``.
 
-    ``ca_cert``: verify against that CA bundle (Caddy's local root). ``insecure``: no check, for a loopback
-    host only (``InsecureTLSRefused`` otherwise). Neither: the system's trust store.
+    ``insecure``: no check, for a loopback host only (``InsecureTLSRefused`` otherwise); it wins over
+    ``ca_cert``, which is then ignored (``check_tls_arguments`` says so). ``ca_cert``: the default trust plus
+    that CA (Caddy's local root). Neither: the default trust.
     """
-    if insecure and ca_cert:
-        raise ValueError("--insecure and --ca-cert are exclusive: --ca-cert verifies, --insecure does not")
-    if ca_cert:
-        return ssl.create_default_context(cafile=str(ca_cert))
     if insecure:
         if not is_loopback_url(api_base):
             raise InsecureTLSRefused(
@@ -355,11 +384,15 @@ def tls_verify(api_base: str, *, insecure: bool = False, ca_cert: str | Path | N
                 "loopback host only (localhost, 127.0.0.1, ::1). Pass --ca-cert with the server's CA instead (#665)."
             )
         return False
+    if ca_cert:
+        return trust_with_ca(ca_cert)
     return True
 
 
 def add_tls_arguments(parser: argparse.ArgumentParser) -> None:
-    """``--ca-cert`` and ``--insecure``, the same on every entry point that talks to Harbor Clerk."""
+    """``--ca-cert`` and ``--insecure`` for the command lines that talk to Harbor Clerk (sweep, retrieval-eval,
+    rerun_pr_j; answer-eval through the sweep's parser). What they resolve to reaches both the REST client and
+    the MCP sessions (``SyncMcpSession(verify=...)``)."""
     parser.add_argument(
         "--ca-cert",
         type=Path,
@@ -381,6 +414,11 @@ def check_tls_arguments(parser: argparse.ArgumentParser, args: argparse.Namespac
         tls_verify(args.api_base, insecure=args.insecure, ca_cert=args.ca_cert)
     except (OSError, ValueError) as exc:  # ValueError covers InsecureTLSRefused; OSError a CA file that will not load
         parser.error(str(exc))
+    if args.insecure and args.ca_cert:
+        print(
+            f"note: --insecure is set, so TLS is not verified and --ca-cert ({args.ca_cert}) is ignored",
+            file=sys.stderr,
+        )
 
 
 class HarborClerkClient:
@@ -397,11 +435,13 @@ class HarborClerkClient:
         headers: dict[str, str] = {}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
+        # Kept for the MCP sessions opened beside this client: they must check the certificate the same way.
+        self.verify = tls_verify(base_url, insecure=insecure, ca_cert=ca_cert)
         self._client = httpx.Client(
             base_url=base_url,
             headers=headers,
             transport=transport,
-            verify=tls_verify(base_url, insecure=insecure, ca_cert=ca_cert),
+            verify=self.verify,
             timeout=timeout_seconds,
         )
 

@@ -344,10 +344,20 @@ class McpSession:
     """Synchronous façade over `mcp.ClientSession` on streamable HTTP, one
     connection per call, after the eval harness's `SyncMcpSession`."""
 
-    def __init__(self, url: str, headers: dict[str, str] | None = None, timeout: float = 60.0):
+    def __init__(
+        self,
+        url: str,
+        headers: dict[str, str] | None = None,
+        timeout: float = 60.0,
+        *,
+        verify: bool | ssl.SSLContext = True,
+    ):
+        """``verify``: what the suite's REST clients get (``AcceptanceConfig.verify``), so HC_CA_CERT and
+        HC_INSECURE govern the MCP connection too."""
         self.url = url
         self._headers = headers or {}
         self._timeout = timeout
+        self._verify = verify
 
     @classmethod
     def bearer(cls, base_url: str, token: str, **kw: Any) -> McpSession:
@@ -363,9 +373,21 @@ class McpSession:
         from mcp.client import streamable_http as sh
 
         if hasattr(sh, "streamable_http_client"):
-            http = httpx.AsyncClient(headers=self._headers, timeout=httpx.Timeout(self._timeout), follow_redirects=True)
+            http = httpx.AsyncClient(
+                headers=self._headers,
+                timeout=httpx.Timeout(self._timeout),
+                follow_redirects=True,
+                verify=self._verify,
+            )
             return sh.streamable_http_client(self.url, http_client=http)
-        return sh.streamablehttp_client(self.url, headers=self._headers, timeout=self._timeout)
+        verify = self._verify
+
+        def factory(headers=None, timeout=None, auth=None) -> httpx.AsyncClient:
+            return httpx.AsyncClient(headers=headers, timeout=timeout, auth=auth, follow_redirects=True, verify=verify)
+
+        return sh.streamablehttp_client(
+            self.url, headers=self._headers, timeout=self._timeout, httpx_client_factory=factory
+        )
 
     async def _with_session(self, fn):
         from mcp import ClientSession

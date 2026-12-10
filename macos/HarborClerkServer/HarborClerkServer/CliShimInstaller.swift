@@ -35,7 +35,21 @@ final class CliShimInstaller {
 
     /// Read the shim (if any) and determine its relationship to the current bundle.
     static func currentStatus() -> CliShimStatus {
-        let url = shimPath
+        status(
+            ofShimAt: shimPath,
+            currentBundle: Bundle.main.resourceURL!.path,
+            currentDefaultURL: AppSettings.shared.localMCPBaseURL,
+            gatewayRootCA: currentGatewayRootCA()
+        )
+    }
+
+    /// The status of the script at `url` against what `install()` would write for these settings.
+    static func status(
+        ofShimAt url: URL,
+        currentBundle: String,
+        currentDefaultURL: String,
+        gatewayRootCA: String?
+    ) -> CliShimStatus {
         guard FileManager.default.fileExists(atPath: url.path) else {
             return .notInstalled
         }
@@ -60,9 +74,6 @@ final class CliShimInstaller {
             .dropFirst("BUNDLE_RESOURCES=".count)
             .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
 
-        let currentBundle = Bundle.main.resourceURL!.path
-        let currentDefaultURL = AppSettings.shared.localMCPBaseURL
-
         // Detect "stale URL": the shim's baked-in URL no longer matches the
         // configured local HTTPS gateway. Older shims had no URL line at all
         // or used the direct HTTP API port — treat them as outdated so the
@@ -70,12 +81,12 @@ final class CliShimInstaller {
         let embeddedDefaultURL = extractEmbeddedDefaultURL(from: contents)
 
         // A shim whose script differs from what install() writes today is outdated too: one written before
-        // the CLI refused to skip TLS verification off loopback (#665) still skips it for a LAN or Tailscale
-        // gateway hostname, and the CLI now refuses that until the shim is re-installed.
+        // #665 injects HARBOR_CLERK_INSECURE_SKIP_VERIFY=1, which the CLI refuses for a host that is not
+        // loopback (a LAN or Tailscale gateway hostname, or a HARBOR_CLERK_URL the user points elsewhere).
         let expected = makeShimContent(
             bundleResources: currentBundle,
             defaultURL: currentDefaultURL,
-            gatewayRootCA: currentGatewayRootCA()
+            gatewayRootCA: gatewayRootCA
         )
         if embeddedBundle == currentBundle && embeddedDefaultURL == currentDefaultURL && contents == expected {
             return .installed(path: url.path)
@@ -140,47 +151,16 @@ final class CliShimInstaller {
         AppSettings.shared.gatewayCertificateMode == .internal ? gatewayRootCAPath(dataDir: AppSettings.dataDir) : nil
     }
 
-    /// Whether `host` is loopback the way the CLI's `is_loopback_url` decides it
-    /// (`src/harbor_clerk/cli/tls.py`): `localhost`, an IPv4 address in 127.0.0.0/8, or the IPv6 loopback.
-    /// Brackets around an IPv6 literal are ignored; a name that merely starts like loopback is not loopback.
-    static func isLoopbackHost(_ host: String) -> Bool {
-        var value = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if value.hasPrefix("[") && value.hasSuffix("]") {
-            value = String(value.dropFirst().dropLast())
-        }
-        if value == "localhost" {
-            return true
-        }
-        var v4 = in_addr()
-        if inet_pton(AF_INET, value, &v4) == 1 {
-            return UInt32(bigEndian: v4.s_addr) >> 24 == 127
-        }
-        var v6 = in6_addr()
-        if inet_pton(AF_INET6, value, &v6) == 1 {
-            let bytes = withUnsafeBytes(of: &v6) { Array($0) }
-            return bytes.dropLast().allSatisfy { $0 == 0 } && bytes.last == 1
-        }
-        return false
-    }
-
-    /// The host of a gateway URL such as `https://[::1]:8443`, or nil if it has none.
-    static func host(ofURL url: String) -> String? {
-        guard let host = URLComponents(string: url)?.host, !host.isEmpty else { return nil }
-        return host
-    }
-
-    /// The shim's TLS lines for the gateway at `defaultURL` (#665). The CLI skips verification for a loopback
-    /// host only, so the shim defaults to skipping it only there. For any other hostname it verifies: against
-    /// Caddy's local root CA when the gateway signs its own certificate and that file exists, else against the
-    /// system trust store (an operator-supplied certificate). Every line yields to the user's own environment.
-    static func tlsLines(defaultURL: String, gatewayRootCA: String?) -> String {
-        if let host = host(ofURL: defaultURL), isLoopbackHost(host) {
-            return #"export HARBOR_CLERK_INSECURE_SKIP_VERIFY="${HARBOR_CLERK_INSECURE_SKIP_VERIFY:-1}""#
-        }
+    /// The shim's TLS line (#665). It never skips verification: the CLI allows that for a loopback host only,
+    /// and the user can point `HARBOR_CLERK_URL` anywhere. It points `HARBOR_CLERK_CA_CERT` at Caddy's local
+    /// root CA when the gateway signs its own certificate and that file exists; the CLI adds that CA to its
+    /// default trust, so it holds for every hostname, a publicly trusted one included. The user's own
+    /// `HARBOR_CLERK_CA_CERT` wins. With an operator-supplied certificate there is no line: the default trust.
+    static func tlsLines(gatewayRootCA: String?) -> String {
         guard let rootCA = gatewayRootCA else {
-            return "# The gateway's hostname is not loopback: TLS is verified against the system trust store."
+            return "# The gateway's certificate is the operator's own: TLS is verified against the default trust store."
         }
-        return "# The gateway's hostname is not loopback: TLS is verified against Caddy's local root CA.\n"
+        return "# TLS is verified against the default trust store plus the gateway's own root CA.\n"
             + #"if [ -z "${HARBOR_CLERK_CA_CERT:-}" ] && [ -f ""# + rootCA
             + #"" ]; then export HARBOR_CLERK_CA_CERT=""# + rootCA + #""; fi"#
     }
@@ -201,7 +181,7 @@ final class CliShimInstaller {
         export PYTHONPATH="$BUNDLE_RESOURCES/venv/lib"
         export PYTHONDONTWRITEBYTECODE=1
         export HARBOR_CLERK_URL="${HARBOR_CLERK_URL:-\(defaultURL)}"
-        \(tlsLines(defaultURL: defaultURL, gatewayRootCA: gatewayRootCA))
+        \(tlsLines(gatewayRootCA: gatewayRootCA))
         exec "$BUNDLE_RESOURCES/venv/bin/python" -m harbor_clerk.cli.main "$@"
         """
     }
