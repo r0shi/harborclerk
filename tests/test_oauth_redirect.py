@@ -6,6 +6,8 @@ smuggles a backslash, or names a scheme a browser would run; authorize redirects
 only to the stored entry the request names exactly, checked again.
 """
 
+import html
+import re
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -134,17 +136,30 @@ async def test_authorize_refuses_a_stored_uri_registration_would_refuse(client, 
         assert "location" not in resp.headers
 
 
+async def _consent_token(client, client_id: str, redirect_uri: str) -> str:
+    """Open the consent page as a browser does: it sets the CSRF cookie on ``client`` and returns the form token."""
+    resp = await client.get("/oauth/authorize", params=_authorize_query(client_id, redirect_uri))
+    assert resp.status_code == 200, resp.text
+    match = re.search(r'name="csrf_token" value="([^"]+)"', resp.text)
+    assert match, "the consent form carries a CSRF token"
+    return html.unescape(match.group(1))
+
+
 async def test_deny_redirects_to_the_registered_uri(client, db_session):
     with_query = "https://client.example/cb?tenant=a"
     client_id = await _register(db_session, [GOOD, with_query])
-    resp = await client.post("/oauth/authorize", data=_authorize_form(client_id, with_query, "deny"))
+    token = await _consent_token(client, client_id, with_query)
+    resp = await client.post("/oauth/authorize", data=_authorize_form(client_id, with_query, "deny", csrf_token=token))
     assert resp.status_code == 302
     assert resp.headers["location"] == f"{with_query}&error=access_denied&state=st"
 
 
 async def test_approve_redirects_with_a_code_to_the_registered_uri(client, db_session, admin_user):
     client_id = await _register(db_session, [GOOD])
-    form = _authorize_form(client_id, GOOD, "approve", email=admin_user.email, password="TestPassword123")
+    token = await _consent_token(client, client_id, GOOD)
+    form = _authorize_form(
+        client_id, GOOD, "approve", email=admin_user.email, password="TestPassword123", csrf_token=token
+    )
     resp = await client.post("/oauth/authorize", data=form)
     assert resp.status_code == 302, resp.text
     location = urlsplit(resp.headers["location"])

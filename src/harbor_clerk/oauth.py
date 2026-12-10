@@ -1,9 +1,11 @@
 """OAuth 2.1 authorization server core — tokens, codes, PKCE, client registration."""
 
 import hashlib
+import hmac
 import ipaddress
 import re
 import secrets
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlencode, urlsplit
@@ -136,6 +138,49 @@ def redirect_with(uri: str, params: dict[str, str]) -> str:
     else:
         separator = "&"
     return f"{uri}{separator}{urlencode(params)}"
+
+
+# ---------------------------------------------------------------------------
+# Consent form CSRF
+# ---------------------------------------------------------------------------
+
+# The consent page is public (it asks for the password), so a token that is only signed could be fetched by
+# anyone and replayed from another site. The token is therefore bound to the browser too: rendering the page
+# sets a random nonce in a SameSite=Strict, HttpOnly cookie, and the form's token is an HMAC over that nonce,
+# the time and the authorize request it was issued for. A POST must carry both, within the lifetime.
+CONSENT_CSRF_COOKIE = "hc_oauth_csrf"
+CONSENT_CSRF_MAX_AGE_SECONDS = 600
+_CONSENT_CSRF_DOMAIN = b"harbor-clerk oauth consent csrf v1\0"
+
+
+def _consent_mac(nonce: str, issued_at: int, request_fields: tuple[str, ...]) -> str:
+    key = hashlib.sha256(_CONSENT_CSRF_DOMAIN + get_settings().secret_key.encode()).digest()
+    message = "\0".join((nonce, str(issued_at), *request_fields)).encode()
+    return hmac.new(key, message, hashlib.sha256).hexdigest()
+
+
+def issue_consent_csrf(request_fields: tuple[str, ...], *, now: float | None = None) -> tuple[str, str]:
+    """A fresh ``(cookie nonce, form token)`` pair for a consent page showing ``request_fields``."""
+    nonce = secrets.token_urlsafe(32)
+    issued_at = int(time.time() if now is None else now)
+    return nonce, f"{issued_at}.{_consent_mac(nonce, issued_at, request_fields)}"
+
+
+def consent_csrf_valid(
+    cookie_nonce: str | None, token: str | None, request_fields: tuple[str, ...], *, now: float | None = None
+) -> bool:
+    """Whether ``token`` was issued to the browser holding ``cookie_nonce`` for exactly ``request_fields``,
+    no more than ``CONSENT_CSRF_MAX_AGE_SECONDS`` ago."""
+    if not cookie_nonce or not token:
+        return False
+    issued_text, _, mac = token.partition(".")
+    if not issued_text.isdigit() or not mac:
+        return False
+    issued_at = int(issued_text)
+    age = (time.time() if now is None else now) - issued_at
+    if not 0 <= age <= CONSENT_CSRF_MAX_AGE_SECONDS:
+        return False
+    return hmac.compare_digest(mac, _consent_mac(cookie_nonce, issued_at, request_fields))
 
 
 # ---------------------------------------------------------------------------
