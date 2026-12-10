@@ -15,6 +15,7 @@ import asyncio
 import ipaddress
 import json
 import logging
+import os
 import ssl
 import sys
 import threading
@@ -412,8 +413,11 @@ def add_tls_arguments(parser: argparse.ArgumentParser) -> None:
 
 def check_tls_arguments(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     """Refuse a bad TLS combination at the command line, before anything runs or spends."""
+    # HC_MCP_URL, when set, is a second host the run talks to: --insecure must be loopback-only there too.
+    hosts = [args.api_base, *([os.environ["HC_MCP_URL"]] if os.environ.get("HC_MCP_URL") else [])]
     try:
-        tls_verify(args.api_base, insecure=args.insecure, ca_cert=args.ca_cert)
+        for host in hosts:
+            tls_verify(host, insecure=args.insecure, ca_cert=args.ca_cert)
     except (OSError, ValueError) as exc:  # ValueError covers InsecureTLSRefused; OSError a CA file that will not load
         parser.error(str(exc))
     if args.insecure and args.ca_cert:
@@ -437,7 +441,8 @@ class HarborClerkClient:
         headers: dict[str, str] = {}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-        # Kept for the MCP sessions opened beside this client: they must check the certificate the same way.
+        # What this client checks base_url's certificate with. An MCP session resolves its own for its URL
+        # (HC_MCP_URL may name another host), with the same tls_verify.
         self.verify = tls_verify(base_url, insecure=insecure, ca_cert=ca_cert)
         self._client = httpx.Client(
             base_url=base_url,

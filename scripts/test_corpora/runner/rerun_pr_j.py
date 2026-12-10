@@ -150,7 +150,7 @@ def _make_mcp_session(*, api_base: str, insecure: bool, ca_cert: Path | None = N
         return SyncMcpSession(
             url=mcp_url,
             headers={"Authorization": f"Bearer {token}"},
-            verify=tls_verify(api_base, insecure=insecure, ca_cert=ca_cert),
+            verify=tls_verify(mcp_url, insecure=insecure, ca_cert=ca_cert),
         )
     user, password = os.environ.get("HC_USERNAME"), os.environ.get("HC_PASSWORD")
     if not (user and password):
@@ -161,7 +161,10 @@ def _make_mcp_session(*, api_base: str, insecure: bool, ca_cert: Path | None = N
     hc.login(user, password)
     # A login token lasts 30 minutes; the session asks for the current one and re-logs in on a 401 (#681).
     return SyncMcpSession(
-        url=mcp_url, bearer=hc.get_bearer_token, refresh_bearer=hc.refresh_bearer_token, verify=hc.verify
+        url=mcp_url,
+        bearer=hc.get_bearer_token,
+        refresh_bearer=hc.refresh_bearer_token,
+        verify=tls_verify(mcp_url, insecure=insecure, ca_cert=ca_cert),
     )
 
 

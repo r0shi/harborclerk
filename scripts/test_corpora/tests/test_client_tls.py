@@ -190,3 +190,47 @@ def test_answer_eval_live_capture_refuses_insecure_off_loopback(monkeypatch):
     monkeypatch.setenv("HC_PASSWORD", "p")
     with pytest.raises(InsecureTLSRefused):
         answer_eval._live_capture_fn(api_base="https://hc.example.com", corpus="cuad", model="qwen3-8b", insecure=True)
+
+
+# ── HC_MCP_URL is a host of its own: --insecure is checked against it too (review round 3) ──
+
+
+def test_the_sweep_refuses_insecure_for_a_non_loopback_mcp_url(tmp_path, capsys, monkeypatch):
+    from scripts.test_corpora.runner import sweep
+
+    monkeypatch.setenv("HC_MCP_URL", "https://mcp.example.com/mcp/mcp")
+    argv = ["--run-id", "t", "--workdir", str(tmp_path), "--api-base", "https://127.0.0.1:8443", "--insecure"]
+    with pytest.raises(SystemExit) as exit_info:
+        sweep.main(argv)
+    assert exit_info.value.code == 2
+    assert "'mcp.example.com'" in capsys.readouterr().err
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_rerun_pr_j_resolves_the_mcp_sessions_verify_for_the_mcp_url(monkeypatch):
+    from scripts.test_corpora.runner import rerun_pr_j
+
+    monkeypatch.setenv("HC_MCP_URL", "https://mcp.example.com/mcp/mcp")
+    monkeypatch.setenv("HC_API_KEY", "hc_test")
+    with pytest.raises(InsecureTLSRefused, match="mcp.example.com"):
+        rerun_pr_j._make_mcp_session(api_base="https://127.0.0.1:8443", insecure=True)
+
+
+def test_answer_eval_resolves_the_mcp_sessions_verify_for_the_mcp_url(monkeypatch):
+    from scripts.test_corpora.runner import answer_eval
+
+    monkeypatch.setenv("HC_MCP_URL", "https://mcp.example.com/mcp/mcp")
+    monkeypatch.setenv("HC_API_KEY", "hc_test")
+    with pytest.raises(InsecureTLSRefused, match="mcp.example.com"):
+        answer_eval._live_capture_fn(
+            api_base="https://127.0.0.1:8443", corpus="cuad", model="claude-sonnet-4-6", insecure=True
+        )
+
+
+def test_a_loopback_mcp_url_with_insecure_gets_an_unverified_session(monkeypatch):
+    from scripts.test_corpora.runner import rerun_pr_j
+
+    monkeypatch.setenv("HC_MCP_URL", "https://localhost:8443/mcp/mcp")
+    monkeypatch.setenv("HC_API_KEY", "hc_test")
+    session = rerun_pr_j._make_mcp_session(api_base="https://127.0.0.1:8443", insecure=True)
+    assert session._verify is False

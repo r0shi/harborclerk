@@ -46,6 +46,7 @@ from scripts.test_corpora.runner.client import (
     SyncMcpSession,
     add_tls_arguments,
     check_tls_arguments,
+    tls_verify,
 )
 from scripts.test_corpora.runner.judge import JudgeClient, vendor_of
 from scripts.test_corpora.runner.metrics import citation_extra, citation_overlap, entity_overlap
@@ -1932,7 +1933,7 @@ def main(argv: list[str] | None = None) -> int:
                                 url=mcp_url,
                                 bearer=hc.get_bearer_token,
                                 refresh_bearer=hc.refresh_bearer_token,
-                                verify=hc.verify,
+                                verify=tls_verify(mcp_url, insecure=args.insecure, ca_cert=args.ca_cert),
                             )
                         text, _lang = _question_text(questions_by_corpus[u.corpus], u.question_id)
                         placeholder = find_unfilled_placeholder(text)
