@@ -25,6 +25,37 @@ ACCEPTED = [
     "cursor://anysphere.cursor-retrieval/oauth/callback",  # a native app's private-use scheme (RFC 8252 §7.1)
 ]
 
+# Plain http to the operator's own network: a self-hosted client that worked before the check (review round 2).
+PRIVATE_HTTP = [
+    "http://10.1.2.3/cb",
+    "http://172.16.0.5:8080/cb",
+    "http://172.31.255.254/cb",
+    "http://192.168.1.20:8080/callback",
+    "http://169.254.10.10/cb",  # link-local
+    "http://100.101.102.103:3000/cb",  # CGNAT, as Tailscale assigns
+    "http://[fd12:3456:789a::1]/cb",  # unique local
+    "http://[fe80::1]/cb",  # link-local
+    "http://nas.local/cb",
+    "http://nas.lan:8080/cb",
+    "http://svc.internal/cb",
+    "http://router.home.arpa/cb",
+    "http://mymac.tailnet-1234.ts.net:8080/cb",
+    "http://nas/cb",  # a single label
+    "http://NAS.LOCAL./cb",  # case and a trailing dot
+]
+
+# Plain http to a public host stays refused.
+PUBLIC_HTTP = [
+    "http://other.example/cb",
+    "http://harbor.example.com/cb",
+    "http://93.184.216.34/cb",
+    "http://172.32.0.1/cb",  # just past 172.16/12
+    "http://100.128.0.1/cb",  # just past 100.64/10
+    "http://[2001:db8::1]/cb",
+    "http://local.example.com/cb",  # "local" as a label, not the suffix
+    "http://evil.ts.net.example.com/cb",
+]
+
 REFUSED = [
     "/oauth/callback",  # a same-origin path: not absolute
     "//other.example/cb",  # scheme-relative
@@ -35,7 +66,7 @@ REFUSED = [
     "JavaScript:void(0)",
     "data:text/html,hello",
     "file:///etc/hosts",
-    "http://other.example/cb",  # plain http off loopback
+    *PUBLIC_HTTP,  # plain http to a public host
     "https://client.example/cb#frag",
     "https://user@other.example/cb",
     "https:///cb",  # no host
@@ -48,6 +79,19 @@ REFUSED = [
 @pytest.mark.parametrize("uri", ACCEPTED)
 def test_registrable_redirect_uris(uri):
     assert redirect_uri_problem(uri) is None
+
+
+@pytest.mark.parametrize("uri", PRIVATE_HTTP)
+def test_plain_http_to_a_private_network_host_is_registrable(uri):
+    assert redirect_uri_problem(uri) is None
+
+
+@pytest.mark.parametrize("uri", PUBLIC_HTTP)
+def test_plain_http_to_a_public_host_is_refused_with_why(uri):
+    assert (
+        redirect_uri_problem(uri)
+        == "plain http is allowed to a loopback or private-network host only, not a public one"
+    )
 
 
 @pytest.mark.parametrize("uri", REFUSED)
@@ -169,8 +213,8 @@ async def test_approve_redirects_with_a_code_to_the_registered_uri(client, db_se
 
 
 async def test_a_registered_uri_the_rule_now_refuses_says_why(client, db_session):
-    """A client registered before the check with http to a LAN host learns what changed (review round 1)."""
-    lan = "http://192.168.1.10/cb"
+    """A client registered before the check with http to a public host learns what changed (review round 1)."""
+    lan = "http://harbor.example.com/cb"
     client_id = await _register(db_session, [lan])
     for resp in (
         await client.get("/oauth/authorize", params=_authorize_query(client_id, lan)),
@@ -178,7 +222,7 @@ async def test_a_registered_uri_the_rule_now_refuses_says_why(client, db_session
     ):
         assert resp.status_code == 400
         detail = resp.json()["detail"]
-        assert "registered but no longer allowed" in detail and "loopback host only" in detail
+        assert "registered but no longer allowed" in detail and "private-network host only" in detail
         assert "Re-register" in detail and "https" in detail
         assert "location" not in resp.headers
 
@@ -187,3 +231,11 @@ async def test_an_unregistered_uri_still_reads_not_registered(client, db_session
     client_id = await _register(db_session, [GOOD])
     resp = await client.get("/oauth/authorize", params=_authorize_query(client_id, "https://other.example/cb"))
     assert resp.status_code == 400 and resp.json()["detail"] == "redirect_uri not registered"
+
+
+async def test_a_lan_client_registered_before_the_check_still_authorizes(client, db_session):
+    """Review round 2: http to a private-network host keeps working for an existing client."""
+    lan = "http://192.168.1.20:8080/callback"
+    client_id = await _register(db_session, [lan])
+    resp = await client.get("/oauth/authorize", params=_authorize_query(client_id, lan))
+    assert resp.status_code == 200, resp.text

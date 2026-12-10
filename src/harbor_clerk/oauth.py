@@ -73,12 +73,43 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
+# Where a self-hosted client may listen over plain http: private, link-local and CGNAT (Tailscale) ranges.
+_PRIVATE_NETWORKS = tuple(
+    ipaddress.ip_network(net)
+    for net in (
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "169.254.0.0/16",
+        "100.64.0.0/10",
+        "fc00::/7",
+        "fe80::/10",
+    )
+)
+_PRIVATE_NAME_SUFFIXES = (".local", ".lan", ".internal", ".home.arpa", ".ts.net")
+
+
+def _is_private_network_host(host: str) -> bool:
+    """A host on the operator's own network: an IP in a private, link-local or CGNAT range, a name under a
+    local-only suffix (``.local``, ``.lan``, ``.internal``, ``.home.arpa``) or the tailnet's ``.ts.net``, or a
+    single-label name. A public DNS name or a public IP is not."""
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        name = host.rstrip(".").lower()
+        return bool(name) and ("." not in name or name.endswith(_PRIVATE_NAME_SUFFIXES))
+    return any(address in network for network in _PRIVATE_NETWORKS if network.version == address.version)
+
+
 def redirect_uri_problem(uri: object) -> str | None:
     """Why ``uri`` cannot be a registered redirect URI, or None when it can.
 
     An OAuth redirect URI is absolute (RFC 6749 §3.1.2), so a same-origin path
-    is not one. Allowed: ``https`` to any host, ``http`` to a loopback host only
-    (RFC 8252 §7.3), and a native app's private-use scheme (RFC 8252 §7.1, e.g.
+    is not one. Allowed: ``https`` to any host; ``http`` to a loopback host (RFC
+    8252 §7.3) or a private-network one (``_is_private_network_host``: a
+    self-hosted client on the LAN or a tailnet, which worked before this check;
+    PKCE S256 is mandatory either way), never to a public host; and a native
+    app's private-use scheme (RFC 8252 §7.1, e.g.
     ``cursor://``). Refused: anything relative or scheme-relative (``//host``),
     a backslash, whitespace or control character (parsers disagree on them), a
     fragment, credentials in the authority, and a scheme a browser would execute
@@ -107,8 +138,8 @@ def redirect_uri_problem(uri: object) -> str | None:
     if scheme in ("http", "https"):
         if not host:
             return "has no host"
-        if scheme == "http" and not _is_loopback_host(host):
-            return "http is allowed to a loopback host only"
+        if scheme == "http" and not (_is_loopback_host(host) or _is_private_network_host(host)):
+            return "plain http is allowed to a loopback or private-network host only, not a public one"
     return None
 
 
@@ -135,7 +166,7 @@ def redirect_uri_refusal(client: OAuthClient, requested: str) -> str:
             if problem is not None:
                 return (
                     f"redirect_uri is registered but no longer allowed: {problem}. Re-register the client with an "
-                    "https redirect URI (plain http is allowed to a loopback host only)."
+                    "https redirect URI (plain http is allowed to a loopback or private-network host only)."
                 )
     return "redirect_uri not registered"
 

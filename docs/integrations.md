@@ -252,6 +252,9 @@ export HARBOR_CLERK_API_KEY="YOUR_API_KEY"
 ```
 
 The certificate names the gateway's hostname, so `HARBOR_CLERK_URL` must use it.
+If you followed earlier instructions, remove `export HARBOR_CLERK_INSECURE_SKIP_VERIFY=1`
+from your shell profile: the shim now sets the CA, and the old export makes the
+CLI skip verification and print a note on every call.
 `HARBOR_CLERK_INSECURE_SKIP_VERIFY=1` (or `--insecure`) skips verification and is
 accepted only when `HARBOR_CLERK_URL` is a loopback host (`localhost`,
 `127.0.0.0/8`, `::1`); for any other host the CLI refuses it with a usage error,
@@ -352,6 +355,12 @@ Clerk skill markdown into the local skill directory.
 ChatGPT-style OAuth connectors require a public HTTPS URL and will authorize
 through the browser. Once connected, the cloud model calls Harbor Clerk tools
 and receives retrieved snippets with citations.
+
+An OAuth client's redirect URI must be `https`, or plain `http` to a loopback or
+private-network host (a LAN or Tailscale address, or a `.local`, `.lan`,
+`.internal`, `.home.arpa`, `.ts.net` or single-label name). Plain `http` to a
+public host is refused at registration, and a client registered with one before
+is told to re-register with an `https` URI.
 
 Make the data boundary explicit when helping users set this up:
 
