@@ -105,6 +105,40 @@ async def test_upload_file_auto_confirm(client, admin_user, admin_token):
     assert session["confirmed"] == 1
 
 
+# Starlette's multipart parser caps a *non-file* part at 1 MB (max_part_size);
+# file parts are spooled without a size limit. The routes once passed
+# File(max_part_size=200 MB) believing it lifted that cap for files, but FastAPI
+# swallowed the unknown keyword into the OpenAPI schema; FastAPI 0.165 rejects
+# it. These pin the behaviour that matters: a file over 1 MB is accepted.
+_OVER_ONE_MB = b"x" * (3 * 1024 * 1024 // 2)
+
+
+async def test_session_upload_accepts_a_file_over_one_megabyte(client, admin_user, admin_token):
+    resp = await client.post(
+        "/api/uploads/sessions", json={"total_files": 1, "auto_confirm": False}, headers=auth_header(admin_token)
+    )
+    sid = resp.json()["session_id"]
+    resp = await client.post(
+        f"/api/uploads/sessions/{sid}/files",
+        files={"file": ("big.txt", io.BytesIO(_OVER_ONE_MB), "text/plain")},
+        headers=auth_header(admin_token),
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["size_bytes"] == len(_OVER_ONE_MB)
+
+
+async def test_legacy_upload_accepts_a_file_over_one_megabyte(client, admin_user, admin_token):
+    resp = await client.post(
+        "/api/uploads",
+        files={"files": ("big-legacy.txt", io.BytesIO(_OVER_ONE_MB), "text/plain")},
+        headers=auth_header(admin_token),
+    )
+    assert resp.status_code == 200, resp.text
+    [result] = resp.json()["files"]
+    assert result["status"] != "skipped"
+    assert result["size_bytes"] == len(_OVER_ONE_MB)
+
+
 # --- Per-file upload (review mode) ---
 
 
