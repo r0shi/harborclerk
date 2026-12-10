@@ -201,10 +201,15 @@ public placeholder. Today that means:
 - Docker default: `https://localhost/t/YOUR_API_KEY`
 
 The macOS native gateway uses a self-signed certificate by default. The bundled
-CLI shim handles that by default for a loopback gateway hostname (it skips
-verification, which the CLI allows on loopback only; with any other hostname,
-set `HARBOR_CLERK_INSECURE_SKIP_VERIFY=0` and `HARBOR_CLERK_CA_CERT`, see
-[CLI Setup](#cli-setup)); MCP clients that enforce system trust may
+CLI shim handles that: for a loopback gateway hostname (`localhost`,
+`127.0.0.0/8`, `::1`) it skips verification, which the CLI allows on loopback
+only; for any other hostname it points `HARBOR_CLERK_CA_CERT` at the gateway's
+own root CA (`~/Library/Application Support/Harbor Clerk/caddy-data/caddy/pki/authorities/local/root.crt`)
+when the gateway signs its own certificate, and otherwise leaves verification to
+the system trust store (a certificate you supply). A shim installed before this
+rule shows **Re-install** in Preferences; until it is re-installed, a CLI
+pointed at a non-loopback hostname refuses to run and says which variable to
+set (see [CLI Setup](#cli-setup)). MCP clients that enforce system trust may
 need a trusted certificate or a public HTTPS URL. Native Preferences also let
 operators set the gateway hostname, choose loopback / all interfaces / a
 detected Tailscale bind address, or point Caddy at certificate and private-key

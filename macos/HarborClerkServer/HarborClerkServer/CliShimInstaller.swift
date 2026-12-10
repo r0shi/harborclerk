@@ -69,7 +69,15 @@ final class CliShimInstaller {
         // user gets prompted to re-install.
         let embeddedDefaultURL = extractEmbeddedDefaultURL(from: contents)
 
-        if embeddedBundle == currentBundle && embeddedDefaultURL == currentDefaultURL {
+        // A shim whose script differs from what install() writes today is outdated too: one written before
+        // the CLI refused to skip TLS verification off loopback (#665) still skips it for a LAN or Tailscale
+        // gateway hostname, and the CLI now refuses that until the shim is re-installed.
+        let expected = makeShimContent(
+            bundleResources: currentBundle,
+            defaultURL: currentDefaultURL,
+            gatewayRootCA: currentGatewayRootCA()
+        )
+        if embeddedBundle == currentBundle && embeddedDefaultURL == currentDefaultURL && contents == expected {
             return .installed(path: url.path)
         } else {
             return .installedOutdated(path: url.path, currentBundle: currentBundle)
@@ -97,7 +105,7 @@ final class CliShimInstaller {
     static func install() throws {
         let bundle = Bundle.main.resourceURL!.path
         let defaultURL = AppSettings.shared.localMCPBaseURL
-        let shim = makeShimContent(bundleResources: bundle, defaultURL: defaultURL)
+        let shim = makeShimContent(bundleResources: bundle, defaultURL: defaultURL, gatewayRootCA: currentGatewayRootCA())
 
         let dir = shimPath.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
@@ -120,12 +128,69 @@ final class CliShimInstaller {
 
     // MARK: - Internal helpers
 
+    /// Where Caddy keeps the root CA it signs the gateway's certificate with under `tls internal`:
+    /// GatewayService runs it with `XDG_DATA_HOME` = `<dataDir>/caddy-data`.
+    static func gatewayRootCAPath(dataDir: URL) -> String {
+        dataDir.appendingPathComponent("caddy-data/caddy/pki/authorities/local/root.crt").path
+    }
+
+    /// The root CA to verify the gateway against, or nil when the operator supplied the certificate
+    /// (custom mode: it chains to whatever CA they chose, which the system trust store may already hold).
+    static func currentGatewayRootCA() -> String? {
+        AppSettings.shared.gatewayCertificateMode == .internal ? gatewayRootCAPath(dataDir: AppSettings.dataDir) : nil
+    }
+
+    /// Whether `host` is loopback the way the CLI's `is_loopback_url` decides it
+    /// (`src/harbor_clerk/cli/tls.py`): `localhost`, an IPv4 address in 127.0.0.0/8, or the IPv6 loopback.
+    /// Brackets around an IPv6 literal are ignored; a name that merely starts like loopback is not loopback.
+    static func isLoopbackHost(_ host: String) -> Bool {
+        var value = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if value.hasPrefix("[") && value.hasSuffix("]") {
+            value = String(value.dropFirst().dropLast())
+        }
+        if value == "localhost" {
+            return true
+        }
+        var v4 = in_addr()
+        if inet_pton(AF_INET, value, &v4) == 1 {
+            return UInt32(bigEndian: v4.s_addr) >> 24 == 127
+        }
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, value, &v6) == 1 {
+            let bytes = withUnsafeBytes(of: &v6) { Array($0) }
+            return bytes.dropLast().allSatisfy { $0 == 0 } && bytes.last == 1
+        }
+        return false
+    }
+
+    /// The host of a gateway URL such as `https://[::1]:8443`, or nil if it has none.
+    static func host(ofURL url: String) -> String? {
+        guard let host = URLComponents(string: url)?.host, !host.isEmpty else { return nil }
+        return host
+    }
+
+    /// The shim's TLS lines for the gateway at `defaultURL` (#665). The CLI skips verification for a loopback
+    /// host only, so the shim defaults to skipping it only there. For any other hostname it verifies: against
+    /// Caddy's local root CA when the gateway signs its own certificate and that file exists, else against the
+    /// system trust store (an operator-supplied certificate). Every line yields to the user's own environment.
+    static func tlsLines(defaultURL: String, gatewayRootCA: String?) -> String {
+        if let host = host(ofURL: defaultURL), isLoopbackHost(host) {
+            return #"export HARBOR_CLERK_INSECURE_SKIP_VERIFY="${HARBOR_CLERK_INSECURE_SKIP_VERIFY:-1}""#
+        }
+        guard let rootCA = gatewayRootCA else {
+            return "# The gateway's hostname is not loopback: TLS is verified against the system trust store."
+        }
+        return "# The gateway's hostname is not loopback: TLS is verified against Caddy's local root CA.\n"
+            + #"if [ -z "${HARBOR_CLERK_CA_CERT:-}" ] && [ -f ""# + rootCA
+            + #"" ]; then export HARBOR_CLERK_CA_CERT=""# + rootCA + #""; fi"#
+    }
+
     /// Generate the shim script content with `BUNDLE_RESOURCES` and the
     /// default local HTTPS gateway URL baked in. The URL line uses `${VAR:-default}` so a
     /// user can still override `HARBOR_CLERK_URL` in their shell for unusual
     /// deployments (e.g. pointing the CLI at a different Harbor Clerk
     /// instance on the network).
-    static func makeShimContent(bundleResources: String, defaultURL: String) -> String {
+    static func makeShimContent(bundleResources: String, defaultURL: String, gatewayRootCA: String? = nil) -> String {
         return """
         #!/bin/sh
         # harbor-clerk — installed by Harbor Clerk Server
@@ -136,7 +201,7 @@ final class CliShimInstaller {
         export PYTHONPATH="$BUNDLE_RESOURCES/venv/lib"
         export PYTHONDONTWRITEBYTECODE=1
         export HARBOR_CLERK_URL="${HARBOR_CLERK_URL:-\(defaultURL)}"
-        export HARBOR_CLERK_INSECURE_SKIP_VERIFY="${HARBOR_CLERK_INSECURE_SKIP_VERIFY:-1}"
+        \(tlsLines(defaultURL: defaultURL, gatewayRootCA: gatewayRootCA))
         exec "$BUNDLE_RESOURCES/venv/bin/python" -m harbor_clerk.cli.main "$@"
         """
     }

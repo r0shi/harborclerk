@@ -100,3 +100,36 @@ def test_the_command_line_exits_with_a_usage_error_before_any_request(capsys):
     assert code == EXIT_USAGE
     err = capsys.readouterr().err
     assert "loopback host only" in err and "--ca-cert" in err
+
+
+def test_a_rejected_certificate_tells_the_operator_what_to_set():
+    """A verification failure names HARBOR_CLERK_CA_CERT, not just the OpenSSL error (#665)."""
+    import httpx
+
+    from harbor_clerk.cli.client import CERTIFICATE_HINT, McpClientError
+
+    def _reject(request):
+        cause = ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed")
+        raise httpx.ConnectError("[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed") from cause
+
+    client = McpHttpClient(CliConfig(url="https://hc.example.com", api_key="hc_test", insecure=False))
+    client._http = httpx.Client(base_url="https://hc.example.com", transport=httpx.MockTransport(_reject))
+    with pytest.raises(McpClientError) as info:
+        client.call_tool("kb_search", {"query": "x"})
+    assert info.value.kind == "connection"
+    assert CERTIFICATE_HINT in info.value.message and "HARBOR_CLERK_CA_CERT" in info.value.message
+
+
+def test_another_connection_error_gets_no_certificate_hint():
+    import httpx
+
+    from harbor_clerk.cli.client import CERTIFICATE_HINT, McpClientError
+
+    def _refuse(request):
+        raise httpx.ConnectError("[Errno 61] Connection refused")
+
+    client = McpHttpClient(CliConfig(url="https://hc.example.com", api_key="hc_test", insecure=False))
+    client._http = httpx.Client(base_url="https://hc.example.com", transport=httpx.MockTransport(_refuse))
+    with pytest.raises(McpClientError) as info:
+        client.call_tool("kb_search", {"query": "x"})
+    assert CERTIFICATE_HINT not in info.value.message

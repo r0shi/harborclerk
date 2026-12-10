@@ -243,6 +243,67 @@ final class CliShimInstallerTests: XCTestCase {
                        "Shim file must be gone after removal")
     }
 
+    // MARK: - TLS: skip verification for a loopback gateway hostname only (#665)
+
+    private let insecureLine = #"export HARBOR_CLERK_INSECURE_SKIP_VERIFY="${HARBOR_CLERK_INSECURE_SKIP_VERIFY:-1}""#
+    private let rootCA = "/Users/x/Library/Application Support/Harbor Clerk/caddy-data/caddy/pki/authorities/local/root.crt"
+
+    /// The same decision as the CLI's `is_loopback_url` (src/harbor_clerk/cli/tls.py): the shim must not default to
+    /// skipping verification where the CLI would refuse it.
+    func testLoopbackHostsMatchTheCli() {
+        for host in ["localhost", "LOCALHOST", "127.0.0.1", "127.1.2.3", "127.255.255.255", "::1", "[::1]", "0:0:0:0:0:0:0:1"] {
+            XCTAssertTrue(CliShimInstaller.isLoopbackHost(host), "\(host) is loopback")
+        }
+        for host in [
+            "localhost.example.com", "127.0.0.1.example.com", "mymac.tailnet.ts.net", "harbor.local",
+            "192.168.1.10", "10.0.0.5", "0.0.0.0", "128.0.0.1", "::2", "::", "127.1", "", "[::2]",
+        ] {
+            XCTAssertFalse(CliShimInstaller.isLoopbackHost(host), "\(host) is not loopback")
+        }
+    }
+
+    func testHostOfGatewayUrls() {
+        XCTAssertEqual(CliShimInstaller.host(ofURL: "https://localhost:8443"), "localhost")
+        XCTAssertEqual(CliShimInstaller.host(ofURL: "https://mymac.tailnet.ts.net:8443"), "mymac.tailnet.ts.net")
+        XCTAssertTrue(CliShimInstaller.isLoopbackHost(CliShimInstaller.host(ofURL: "https://[::1]:8443") ?? ""))
+        XCTAssertNil(CliShimInstaller.host(ofURL: "not a url"))
+    }
+
+    func testLoopbackGatewaySkipsVerificationByDefault() {
+        for url in ["https://localhost:8443", "https://127.0.0.1:8443", "https://[::1]:8443"] {
+            let content = CliShimInstaller.makeShimContent(bundleResources: "/x", defaultURL: url, gatewayRootCA: rootCA)
+            XCTAssertTrue(content.contains(insecureLine), "\(url): a loopback gateway keeps the insecure default")
+            XCTAssertFalse(content.contains("HARBOR_CLERK_CA_CERT"), "\(url): no CA line on loopback")
+        }
+    }
+
+    func testNonLoopbackGatewayVerifiesAgainstCaddysRootCA() {
+        let content = CliShimInstaller.makeShimContent(
+            bundleResources: "/x", defaultURL: "https://mymac.tailnet.ts.net:8443", gatewayRootCA: rootCA
+        )
+        XCTAssertFalse(content.contains("HARBOR_CLERK_INSECURE_SKIP_VERIFY"),
+                       "The CLI refuses to skip verification off loopback; the shim must not ask it to")
+        let caLine = #"if [ -z "${HARBOR_CLERK_CA_CERT:-}" ] && [ -f ""# + rootCA
+            + #"" ]; then export HARBOR_CLERK_CA_CERT=""# + rootCA + #""; fi"#
+        XCTAssertTrue(content.contains(caLine),
+                      "The shim must point the CLI at Caddy's root CA when it exists, yielding to the user's own setting")
+    }
+
+    func testNonLoopbackGatewayWithOperatorCertificateUsesTheSystemTrustStore() {
+        let content = CliShimInstaller.makeShimContent(
+            bundleResources: "/x", defaultURL: "https://harbor.example.com:8443", gatewayRootCA: nil
+        )
+        XCTAssertFalse(content.contains("HARBOR_CLERK_INSECURE_SKIP_VERIFY"))
+        XCTAssertFalse(content.contains("export HARBOR_CLERK_CA_CERT"))
+        XCTAssertTrue(content.contains("system trust store"))
+    }
+
+    func testGatewayRootCAPathIsWhereCaddyKeepsItsLocalRoot() {
+        let dataDir = URL(fileURLWithPath: "/Users/x/Library/Application Support/Harbor Clerk")
+        XCTAssertEqual(CliShimInstaller.gatewayRootCAPath(dataDir: dataDir), rootCA,
+                       "GatewayService runs Caddy with XDG_DATA_HOME=<dataDir>/caddy-data")
+    }
+
     // MARK: - shimPath is in ~/.local/bin
 
     func testShimPathIsInLocalBin() {

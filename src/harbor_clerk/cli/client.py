@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import ssl
 import uuid
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -25,6 +26,28 @@ class McpClientError(Exception):
 
     def __str__(self) -> str:
         return self.message
+
+
+# What a certificate the CLI could not verify needs from the operator (#665): the CA, not skipping the check.
+CERTIFICATE_HINT = (
+    "The server's TLS certificate could not be verified. Point HARBOR_CLERK_CA_CERT (or --ca-cert) at the CA "
+    "that signed it: for the Harbor Clerk Server gateway, ~/Library/Application Support/Harbor Clerk/caddy-data/"
+    "caddy/pki/authorities/local/root.crt (re-installing the CLI from Preferences sets it); for Docker Compose, "
+    "Caddy's root CA (see docs/integrations.md). Skipping verification (HARBOR_CLERK_INSECURE_SKIP_VERIFY) is "
+    "allowed for a loopback host only."
+)
+
+
+def _certificate_rejected(exc: BaseException) -> bool:
+    """Whether ``exc`` (or what caused it) is a failed certificate verification."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(current):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 class McpHttpClient:
@@ -70,7 +93,10 @@ class McpHttpClient:
         except (httpx.TransportError, ConnectionError) as e:
             # A reset or a cut response is a connection failure to the user as much as a refusal is; narrower
             # left a traceback on the terminal (#690).
-            raise McpClientError(kind="connection", message=str(e)) from e
+            message = str(e)
+            if _certificate_rejected(e):
+                message = f"{message}\n{CERTIFICATE_HINT}"
+            raise McpClientError(kind="connection", message=message) from e
 
         if resp.status_code == 401:
             raise McpClientError(
