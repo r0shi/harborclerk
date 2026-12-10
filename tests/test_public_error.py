@@ -120,3 +120,123 @@ def test_model_download_progress_publishes_no_exception_text(monkeypatch, tmp_pa
     assert entry["status"] == "error"
     assert MARKER not in json.dumps(entry)
     assert re.fullmatch(r"unreachable \(ref [0-9a-f]{8}\)", entry["error"]), entry["error"]
+
+
+REFUSED = __import__("errno").ECONNREFUSED  # 61 on macOS, 111 on Linux: asyncio writes the platform's
+
+
+# ── a database or service that cannot be reached is "unreachable", not "failed" (review round 1) ──
+
+
+def _closed_port() -> int:
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+async def test_a_real_refused_postgres_connect_is_unreachable():
+    """asyncpg on localhost raises a plain OSError naming every address it tried (::1 and 127.0.0.1)."""
+    import asyncio
+
+    import asyncpg
+
+    port = _closed_port()
+    with pytest.raises(OSError) as info:
+        await asyncio.wait_for(asyncpg.connect(host="localhost", port=port, user="x", database="x", timeout=5), 10)
+    assert error_code(info.value) == "unreachable", repr(info.value)
+
+
+async def test_a_real_refused_connect_through_sqlalchemy_is_unreachable():
+    import asyncio
+
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    engine = create_async_engine(f"postgresql+asyncpg://x@127.0.0.1:{_closed_port()}/x")
+    try:
+
+        async def _probe():
+            async with engine.connect() as conn:
+                await conn.execute(text("SELECT 1"))
+
+        with pytest.raises(Exception) as info:
+            await asyncio.wait_for(_probe(), 10)
+    finally:
+        await engine.dispose()
+    assert error_code(info.value) == "unreachable", repr(info.value)
+
+
+def test_a_real_refused_socket_connect_is_unreachable():
+    import socket
+
+    with pytest.raises(OSError) as info:
+        socket.create_connection(("127.0.0.1", _closed_port()), timeout=5)
+    assert error_code(info.value) == "unreachable"
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        OSError(
+            f"Multiple exceptions: [Errno {REFUSED}] Connect call failed ('::1', 5432, 0, 0), "
+            f"[Errno {REFUSED}] Connect call failed ('127.0.0.1', 5432)"
+        ),
+        OSError(  # this platform's numbers, as asyncio writes them: refused, then no route
+            f"Multiple exceptions: [Errno {__import__('errno').ECONNREFUSED}] Connect call failed ('::1', 5432, 0, 0), "
+            f"[Errno {__import__('errno').EHOSTUNREACH}] Connect call failed ('10.0.0.5', 5432)"
+        ),
+        __import__("socket").gaierror(8, "nodename nor servname provided, or not known"),
+        OSError(__import__("errno").EHOSTUNREACH, "No route to host"),
+        OSError(__import__("errno").ENETUNREACH, "Network is unreachable"),
+    ],
+)
+def test_connection_level_oserrors_are_unreachable(exc):
+    assert error_code(exc) == "unreachable"
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        FileNotFoundError(2, "No such file or directory", "/srv/x"),
+        PermissionError(13, "Permission denied", "/srv/x"),
+        OSError(__import__("errno").ENOSPC, "No space left on device"),
+        OSError(
+            f"Multiple exceptions: [Errno {__import__('errno').ECONNREFUSED}] Connect call failed, "
+            f"[Errno {__import__('errno').ENOENT}] No such file or directory"
+        ),
+        OSError("something else entirely"),
+    ],
+)
+def test_other_oserrors_are_failed(exc):
+    assert error_code(exc) == "failed"
+
+
+def test_a_wrapped_connection_error_is_unreachable():
+    try:
+        try:
+            raise OSError(f"Multiple exceptions: [Errno {REFUSED}] Connect call failed ('::1', 1), [Errno {REFUSED}] x")
+        except OSError as inner:
+            raise RuntimeError("could not connect") from inner
+    except RuntimeError as outer:
+        assert error_code(outer) == "unreachable"
+
+
+async def test_health_reports_an_unreachable_postgres_as_unreachable(client, monkeypatch):
+    """The outage the Status page most needs to name: the database refusing connections."""
+    from harbor_clerk.db import get_session
+
+    async def _refused_session():
+        class _Session:
+            async def execute(self, *_a, **_k):
+                raise OSError(
+                    f"Multiple exceptions: [Errno {REFUSED}] Connect call failed ('::1', 5432, 0, 0), "
+                    f"[Errno {REFUSED}] Connect call failed ('127.0.0.1', 5432)"
+                )
+
+        yield _Session()
+
+    client._transport.app.dependency_overrides[get_session] = _refused_session
+    resp = await client.get("/api/system/health")
+    assert re.fullmatch(r"error: unreachable \(ref [0-9a-f]{8}\)", resp.json()["checks"]["postgres"]), resp.text

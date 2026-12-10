@@ -29,7 +29,10 @@ timeout) and a reference to the log line holding the detail.
 
 from __future__ import annotations
 
+import errno
 import logging
+import re
+import socket
 import uuid
 
 import httpx
@@ -49,9 +52,51 @@ def error_code(exc: BaseException) -> str:
     """
     if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
         return "timeout"
-    if isinstance(exc, (ConnectionError, httpx.NetworkError)):
+    if isinstance(exc, (ConnectionError, httpx.NetworkError)) or _connection_failed(exc):
         return "unreachable"
     return "failed"
+
+
+# The errnos of a connection that could not be made or was lost. A file error (ENOENT, EACCES, ENOSPC...) is
+# not among them: an OSError from the disk is a failure, not an unreachable service.
+_CONNECTION_ERRNOS = frozenset(
+    {
+        errno.ECONNREFUSED,
+        errno.ECONNRESET,
+        errno.ECONNABORTED,
+        errno.EHOSTUNREACH,
+        errno.ENETUNREACH,
+        errno.EHOSTDOWN,
+        errno.ENETDOWN,
+        errno.EADDRNOTAVAIL,
+        errno.ETIMEDOUT,
+    }
+)
+_ERRNO_IN_TEXT = re.compile(r"\[Errno (\d+)\]")
+
+
+def _connection_failed(exc: BaseException) -> bool:
+    """Whether ``exc``, or the exception it wraps, is an ``OSError`` from failing to reach a host.
+
+    asyncpg (and SQLAlchemy above it, which passes it on) raises a plain ``OSError`` with no errno when
+    every address of a name fails: asyncio's ``Multiple exceptions: [Errno 61] Connect call failed ('::1',
+    ...), [Errno 61] ...`` for ``localhost``. That counts when every errno it lists is a connection errno.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, socket.gaierror):  # the name did not resolve
+            return True
+        if isinstance(current, OSError):
+            if current.errno in _CONNECTION_ERRNOS:
+                return True
+            if current.errno is None and str(current).startswith("Multiple exceptions: "):
+                listed = [int(code) for code in _ERRNO_IN_TEXT.findall(str(current))]
+                if listed and all(code in _CONNECTION_ERRNOS for code in listed):
+                    return True
+        current = getattr(current, "orig", None) or current.__cause__ or current.__context__
+    return False
 
 
 def error_ref() -> str:
