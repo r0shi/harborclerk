@@ -145,17 +145,18 @@ final class CliShimInstaller {
         dataDir.appendingPathComponent("caddy-data/caddy/pki/authorities/local/root.crt").path
     }
 
-    /// The root CA to verify the gateway against, or nil when the operator supplied the certificate
-    /// (custom mode: it chains to whatever CA they chose, which the system trust store may already hold).
+    /// The root CA to verify the gateway against, or nil when the operator supplied the certificate.
+    /// Custom mode needs no CA line: the CLI verifies against the OS trust store (the macOS keychain, through
+    /// truststore), so a CA the operator trusts there, mkcert's or a company's, is trusted by the CLI too.
     static func currentGatewayRootCA() -> String? {
         AppSettings.shared.gatewayCertificateMode == .internal ? gatewayRootCAPath(dataDir: AppSettings.dataDir) : nil
     }
 
-    /// The shim's TLS line (#665). It never skips verification: the CLI allows that for a loopback host only,
-    /// and the user can point `HARBOR_CLERK_URL` anywhere. It points `HARBOR_CLERK_CA_CERT` at Caddy's local
-    /// root CA when the gateway signs its own certificate and that file exists; the CLI adds that CA to its
-    /// default trust, so it holds for every hostname, a publicly trusted one included. The user's own
-    /// `HARBOR_CLERK_CA_CERT` wins. With an operator-supplied certificate there is no line: the default trust.
+    /// The shim's TLS line (#665). The CLI always verifies; there is nothing to skip. It points
+    /// `HARBOR_CLERK_CA_CERT` at Caddy's local root CA when the gateway signs its own certificate and that file
+    /// exists; the CLI adds that CA to the OS trust store it verifies against, so it holds for every hostname, a
+    /// publicly trusted one included. The user's own `HARBOR_CLERK_CA_CERT` wins. With an operator-supplied
+    /// certificate there is no line: the OS trust store (keychain included) decides.
     static func tlsLines(gatewayRootCA: String?) -> String {
         guard let rootCA = gatewayRootCA else {
             return "# The gateway's certificate is the operator's own: TLS is verified against the default trust store."

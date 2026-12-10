@@ -1,5 +1,6 @@
-"""The CLI always verifies TLS (#665): --ca-cert adds a CA to the default trust, and a loopback URL with no CA
-uses the macOS gateway's root CA when it exists, so CLI shims installed before #665 keep working."""
+"""The CLI always verifies TLS (#665), against the OS trust store (truststore). --ca-cert adds a CA to it, and
+with none the macOS gateway's root CA is added when it exists, for any host, so CLI shims installed before #665
+keep working."""
 
 import ssl
 from pathlib import Path
@@ -11,16 +12,12 @@ import pytest
 from harbor_clerk.cli import main as cli_main
 from harbor_clerk.cli.client import McpHttpClient
 from harbor_clerk.cli.config import CliConfig, resolve_config
-from harbor_clerk.cli.tls import is_loopback_url, native_gateway_root_ca, tls_verify
+from harbor_clerk.cli.tls import native_gateway_root_ca, os_trust, tls_verify
 
-LOOPBACK = [
-    "https://localhost",
-    "https://LOCALHOST:8443",
-    "https://127.0.0.1",
-    "https://127.0.0.2:443",
+URLS = [  # loopback, LAN, Tailscale-style and public hosts alike
+    "https://localhost:8443",
+    "https://127.0.0.1:8443",
     "https://[::1]:8443",
-]
-NOT_LOOPBACK = [
     "https://hc.example.com",
     "https://192.168.1.10:8443",
     "https://localhost.example.com",
@@ -39,14 +36,39 @@ def _clean_env(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
 
 
-@pytest.mark.parametrize("url", LOOPBACK)
-def test_loopback(url):
-    assert is_loopback_url(url)
+def test_the_cli_verifies_against_the_os_trust_store():
+    """Review round 4: certifi alone never reads the macOS keychain, so an operator's mkcert or company CA trusted
+    there failed. The CLI's base trust is the OS store, through truststore; a CA is added to it."""
+    import truststore
+
+    for ctx in (os_trust(), os_trust(ca_cert=certifi.where())):
+        assert isinstance(ctx, truststore.SSLContext)
+        assert ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname
 
 
-@pytest.mark.parametrize("url", NOT_LOOPBACK)
-def test_not_loopback(url):
-    assert not is_loopback_url(url)
+def test_the_client_uses_the_os_trust_store(monkeypatch):
+    import truststore
+
+    from harbor_clerk.cli import client as cli_client
+
+    built: list = []
+    real = cli_client.os_trust
+
+    def _spy(**kwargs):
+        built.append(real(**kwargs))
+        return built[-1]
+
+    monkeypatch.setattr(cli_client, "os_trust", _spy)
+    McpHttpClient(CliConfig(url="https://hc.example.com", api_key="hc_test"))
+    assert len(built) == 1 and isinstance(built[0], truststore.SSLContext)
+
+
+def test_a_ca_is_added_to_the_os_trust_store(two_cas, tmp_path):
+    from tests.cli.tls_fixtures import handshake_ok, server_context
+
+    _public, gateway = two_cas
+    assert handshake_ok(os_trust(ca_cert=gateway.cert_path), server_context(gateway, tmp_path))
+    assert not handshake_ok(os_trust(), server_context(gateway, tmp_path)), "the CA is what makes it verify"
 
 
 def test_there_is_no_insecure_flag(capsys):
@@ -56,7 +78,7 @@ def test_there_is_no_insecure_flag(capsys):
 
 
 def test_without_a_ca_the_default_trust_verifies():
-    assert tls_verify() is True
+    assert tls_verify() is True  # the acceptance suite's helper
     cfg = resolve_config(url="https://hc.example.com", api_key=None)
     assert cfg.ca_cert is None
 
@@ -75,7 +97,7 @@ def test_a_ca_cert_that_does_not_load_is_a_usage_error(tmp_path):
         resolve_config(url="https://hc.example.com", api_key=None, ca_cert=str(tmp_path / "x.pem"))
 
 
-# ── the CA is additive (review round 1) ──
+# ── the acceptance suite's helper: httpx's default trust plus the CA, additive (review round 1) ──
 
 
 @pytest.fixture
@@ -135,29 +157,20 @@ def test_the_native_root_ca_path_follows_the_swift_side(tmp_path):
     assert native_gateway_root_ca() == expected
 
 
-@pytest.mark.parametrize("url", ["https://localhost:8443", "https://127.0.0.1:8443", "https://[::1]:8443"])
-def test_an_old_shim_on_loopback_verifies_against_the_native_root(monkeypatch, capsys, two_cas, tmp_path, url):
-    """What an old shim exports (HARBOR_CLERK_URL on loopback, the retired insecure switch, no CA): the CLI uses
-    the gateway's root CA, additively, and says the switch is ignored."""
+@pytest.mark.parametrize("url", URLS)
+def test_an_old_shim_verifies_against_the_native_root_for_any_host(monkeypatch, capsys, two_cas, tmp_path, url):
+    """What an old shim exports (its gateway URL, loopback or a LAN/Tailscale name, the retired insecure switch,
+    no CA): the CLI adds the gateway's root CA, the user's own local CA, and says the switch is ignored."""
     from tests.cli.tls_fixtures import handshake_ok, server_context
 
-    public, gateway = two_cas
+    _public, gateway = two_cas
     root = _install_native_root(gateway)
     monkeypatch.setenv("HARBOR_CLERK_URL", url)
     monkeypatch.setenv("HARBOR_CLERK_INSECURE_SKIP_VERIFY", "1")
     cfg = resolve_config(url=None, api_key=None)
     assert cfg.ca_cert == str(root)
     assert "no longer supported" in capsys.readouterr().err
-    ctx = tls_verify(ca_cert=cfg.ca_cert)
-    assert handshake_ok(ctx, server_context(gateway, tmp_path))
-    assert handshake_ok(ctx, server_context(public, tmp_path)), "still additive"
-
-
-@pytest.mark.parametrize("url", NOT_LOOPBACK)
-def test_no_native_root_off_loopback(two_cas, url):
-    _public, gateway = two_cas
-    _install_native_root(gateway)
-    assert resolve_config(url=url, api_key=None).ca_cert is None
+    assert handshake_ok(os_trust(ca_cert=cfg.ca_cert), server_context(gateway, tmp_path))
 
 
 def test_no_native_root_when_the_file_is_absent():
@@ -165,12 +178,21 @@ def test_no_native_root_when_the_file_is_absent():
     assert resolve_config(url="https://localhost:8443", api_key=None).ca_cert is None
 
 
-def test_an_explicit_ca_wins_over_the_native_root(two_cas):
+def test_an_explicit_ca_wins_over_the_native_root(two_cas, monkeypatch):
     _public, gateway = two_cas
     _install_native_root(gateway)
     assert resolve_config(url="https://localhost:8443", api_key=None, ca_cert=certifi.where()).ca_cert == (
         certifi.where()
     )
+    monkeypatch.setenv("HARBOR_CLERK_CA_CERT", certifi.where())
+    assert resolve_config(url="https://mymac.tailnet.ts.net:8443", api_key=None).ca_cert == certifi.where()
+
+
+@pytest.mark.parametrize("value", ["0", "false", "no", "", "off"])
+def test_the_retired_switch_notes_only_when_true(monkeypatch, capsys, value):
+    monkeypatch.setenv("HARBOR_CLERK_INSECURE_SKIP_VERIFY", value)
+    resolve_config(url="https://hc.example.com", api_key=None)
+    assert capsys.readouterr().err == ""
 
 
 # ── what the operator is told when a certificate fails ──

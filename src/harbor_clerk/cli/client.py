@@ -12,7 +12,7 @@ import httpx
 
 from harbor_clerk.cli import __version__
 from harbor_clerk.cli.config import CliConfig
-from harbor_clerk.cli.tls import tls_verify
+from harbor_clerk.cli.tls import os_trust
 
 ErrorKind = Literal["connection", "auth", "cli_disabled", "http", "protocol"]
 
@@ -32,9 +32,9 @@ class McpClientError(Exception):
 # the check.
 CERTIFICATE_HINT = (
     "The server's TLS certificate could not be verified. Pass --ca-cert (or set HARBOR_CLERK_CA_CERT) with the CA "
-    "that signed it, which the CLI adds to its default trust: for the Harbor Clerk Server gateway, "
+    "that signed it, which the CLI adds to the OS trust store: for the Harbor Clerk Server gateway, "
     "~/Library/Application Support/Harbor Clerk/caddy-data/caddy/pki/authorities/local/root.crt (used "
-    "automatically for a localhost URL once it exists; the CLI shim sets it for any other); for Docker Compose, "
+    "automatically once it exists); for Docker Compose, "
     "Caddy's root CA (see docs/integrations.md). HARBOR_CLERK_URL must use the hostname the certificate names."
 )
 
@@ -59,8 +59,8 @@ class McpHttpClient:
         self._http = httpx.Client(
             base_url=config.url,
             timeout=httpx.Timeout(30.0, connect=10.0),
-            # Always verified (#665): the default trust, plus the CA resolve_config settled on.
-            verify=tls_verify(ca_cert=config.ca_cert),
+            # Always verified (#665): the OS trust store, plus the CA resolve_config settled on.
+            verify=os_trust(ca_cert=config.ca_cert),
             # Follow redirects: the CLI posts to /mcp/, which current servers
             # answer directly, but a reverse proxy in front of one may still
             # redirect, and httpx's default (no follow) would surface that as a

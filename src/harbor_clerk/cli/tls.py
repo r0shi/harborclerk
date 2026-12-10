@@ -6,33 +6,19 @@ for Caddy's ``tls internal``, the local root CA in its data directory). That CA
 is **additive**: it is trusted on top of the default trust a plain client has,
 so setting it never breaks a host with a publicly trusted certificate.
 
-Shared by the CLI and the acceptance suite (``acceptance/``, which runs in this
-package's environment). The eval harness (``scripts/test_corpora``) is its own
-project with its own copy in ``runner/client.py``.
+The product CLI verifies against the OS trust store (``os_trust``). The acceptance
+suite (``acceptance/``, which runs in this package's environment) uses httpx's
+default trust plus its CA (``tls_verify``), as the eval harness
+(``scripts/test_corpora``) does with its own copy in ``runner/client.py``.
 """
 
 from __future__ import annotations
 
-import ipaddress
 import ssl
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import httpx
-
-
-def is_loopback_url(url: str) -> bool:
-    """Whether ``url``'s host is ``localhost`` or a loopback address (``127.0.0.0/8``, ``::1``)."""
-    try:
-        host = (urlsplit(url).hostname or "").lower()
-    except ValueError:
-        return False
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
+import truststore
 
 
 def native_gateway_root_ca() -> Path:
@@ -61,6 +47,17 @@ def trust_with_ca(ca_cert: str | Path) -> ssl.SSLContext:
     ``ca_cert``. ``OSError`` (``ssl.SSLError`` included) if the file does not load."""
     context = httpx.create_ssl_context()
     context.load_verify_locations(cafile=str(ca_cert))
+    return context
+
+
+def os_trust(*, ca_cert: str | Path | None = None) -> ssl.SSLContext:
+    """The product CLI's ``verify``: the OS trust store (the macOS keychain, the Windows store, the system CA
+    bundle on Linux, through ``truststore``), plus ``ca_cert`` when given. A CA an operator trusts in the
+    keychain (mkcert's, a company's) therefore verifies without any flag. ``OSError`` if ``ca_cert`` does not
+    load. Never unverified."""
+    context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    if ca_cert:
+        context.load_verify_locations(cafile=str(ca_cert))
     return context
 
 

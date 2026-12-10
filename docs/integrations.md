@@ -204,12 +204,15 @@ The macOS native gateway uses a certificate signed by its own local root CA by
 default. The bundled CLI shim handles that without skipping verification: it
 points `HARBOR_CLERK_CA_CERT` at that root
 (`~/Library/Application Support/Harbor Clerk/caddy-data/caddy/pki/authorities/local/root.crt`)
-once the gateway has created it, and the CLI trusts it in addition to its
-default trust, so the same shim also reaches a host with a public certificate.
-With a certificate you supply, the shim sets nothing and the default trust
-applies. A shim installed before this shows **Re-install** in Preferences. Until
-it is re-installed it keeps working on its `localhost` URL: the CLI uses that
-root CA by itself for a loopback URL when no CA is set, and ignores the
+once the gateway has created it. The CLI verifies against the operating
+system's trust store (the macOS keychain) and adds that root to it, so the same
+shim also reaches a host with a public certificate. With a certificate you supply
+(custom-certificate mode), the shim sets nothing: a public certificate verifies
+as it is, and so does one from a private CA you trust in the keychain, such as
+mkcert's or your company's; otherwise set `HARBOR_CLERK_CA_CERT` to that CA. A
+shim installed before this shows **Re-install** in Preferences. Until it is
+re-installed it keeps working: when no CA is set, the CLI adds the gateway's root
+CA by itself once the file exists, whatever the URL's host, and it ignores the
 `HARBOR_CLERK_INSECURE_SKIP_VERIFY=1` the old shim exports, with a note. MCP
 clients that enforce system trust may
 need a trusted certificate or a public HTTPS URL. Native Preferences also let
@@ -244,8 +247,8 @@ export PATH="$HOME/.local/bin:$PATH"
 ```
 
 Without the shim (Docker Compose, another machine), name the URL and the CA that
-signed its certificate. The CA is added to the default trust, never used instead
-of it:
+signed its certificate. The CA is added to the operating system's trust store,
+never used instead of it:
 
 ```bash
 export HARBOR_CLERK_URL="https://localhost"
