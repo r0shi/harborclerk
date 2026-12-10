@@ -13,7 +13,7 @@ from pathlib import Path
 # Default targets the macOS native Harbor Clerk Server on its default api_port.
 # Override via HC_API_BASE if you've changed the port (Preferences → API port)
 # or if you're running Harbor Clerk via Docker Compose (use "https://localhost"
-# and pass --insecure on sweep invocations to tolerate Caddy's self-signed cert).
+# and pass --ca-cert with Caddy's local root CA; --insecure is refused off loopback, #665).
 API_BASE = os.environ.get("HC_API_BASE", "http://localhost:8100")
 ANTHROPIC_API_KEY_ENV = "ANTHROPIC_API_KEY"
 

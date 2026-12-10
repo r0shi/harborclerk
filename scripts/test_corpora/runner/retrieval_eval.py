@@ -52,7 +52,7 @@ from typing import Any
 import httpx
 
 from scripts.test_corpora import conftest as cfg
-from scripts.test_corpora.runner.client import HarborClerkClient
+from scripts.test_corpora.runner.client import HarborClerkClient, add_tls_arguments, check_tls_arguments
 from scripts.test_corpora.runner.metrics import ndcg_at_k, recall_at_k, reciprocal_rank
 from scripts.test_corpora.runner.quality import baseline_quality_problem
 
@@ -373,6 +373,7 @@ def run(
     ks: list[int],
     search_k: int,
     insecure: bool,
+    ca_cert: Path | None = None,
     regression_threshold: float = 0.05,
     search_fn: Callable[[HarborClerkClient, str, int], list[str]] | None = None,
 ) -> int:
@@ -404,7 +405,7 @@ def run(
         return 2
 
     # HC client + auth
-    hc = HarborClerkClient(api_base, verify=not insecure)
+    hc = HarborClerkClient(api_base, insecure=insecure, ca_cert=ca_cert)
     email = os.environ.get("HC_USERNAME")
     password = os.environ.get("HC_PASSWORD")
     if email and password:
@@ -544,6 +545,7 @@ def main_from_args(args: argparse.Namespace) -> int:
         ks=ks,
         search_k=args.search_k,
         insecure=args.insecure,
+        ca_cert=getattr(args, "ca_cert", None),
         regression_threshold=args.regression_threshold,
     )
 
@@ -555,7 +557,8 @@ if __name__ == "__main__":
     parser.add_argument("--workdir", default=str(cfg.WORKDIR_DEFAULT))
     parser.add_argument("--api-base", default=cfg.API_BASE)
     parser.add_argument("--corpora", default="")
-    parser.add_argument("--insecure", action="store_true")
+    add_tls_arguments(parser)
     add_cli_args(parser)
     parsed = parser.parse_args()
+    check_tls_arguments(parser, parsed)
     sys.exit(main_from_args(parsed))

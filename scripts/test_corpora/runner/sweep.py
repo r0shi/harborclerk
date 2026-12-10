@@ -41,7 +41,12 @@ from scripts.test_corpora.corpora.manifest import CorpusManifest
 from scripts.test_corpora.runner import answer_key, spend
 from scripts.test_corpora.runner.circuit_breaker import CircuitBreaker, is_operational_failure
 from scripts.test_corpora.runner.claude_baseline import BaselineGenerator
-from scripts.test_corpora.runner.client import HarborClerkClient, SyncMcpSession
+from scripts.test_corpora.runner.client import (
+    HarborClerkClient,
+    SyncMcpSession,
+    add_tls_arguments,
+    check_tls_arguments,
+)
 from scripts.test_corpora.runner.judge import JudgeClient, vendor_of
 from scripts.test_corpora.runner.metrics import citation_extra, citation_overlap, entity_overlap
 from scripts.test_corpora.runner.quality import (
@@ -481,7 +486,7 @@ def make_parser() -> argparse.ArgumentParser:
     p.add_argument("--corpora", default="")
     p.add_argument("--depth", default=cfg.DEFAULT_DEPTH)
     p.add_argument("--time-limit-minutes", type=int, default=30)
-    p.add_argument("--insecure", action="store_true", help="disable TLS verify (self-signed)")
+    add_tls_arguments(p)
     p.add_argument("--dry-run", action="store_true", help="run Phase 0 only, no API calls beyond acquire")
     p.add_argument(
         "--no-wait-for-summaries",
@@ -1400,7 +1405,9 @@ def _ensure_model(hc: HarborClerkClient, current_model: str | None, target_model
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = make_parser().parse_args(argv)
+    parser = make_parser()
+    args = parser.parse_args(argv)
+    check_tls_arguments(parser, args)
     workdir = Path(args.workdir).expanduser()
     run_dir = workdir / cfg.RESULTS_DIR_NAME / args.run_id
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -1605,7 +1612,7 @@ def main(argv: list[str] | None = None) -> int:
             log.info("cloud spend estimate for the pending units: USD %.2f of %.2f", estimate, meter.cap_usd)
 
         # Build clients
-        hc = HarborClerkClient(args.api_base, verify=not args.insecure)
+        hc = HarborClerkClient(args.api_base, insecure=args.insecure, ca_cert=args.ca_cert)
         if not args.dry_run:
             email = os.environ.get("HC_USERNAME")
             password = os.environ.get("HC_PASSWORD")

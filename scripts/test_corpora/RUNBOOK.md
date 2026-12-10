@@ -102,7 +102,7 @@ Harbor Clerk listens differently depending on how you run it:
 | Setup | URL | TLS? |
 | --- | --- | --- |
 | **macOS native** (Harbor Clerk Server menubar app) | `http://localhost:<api_port>` (default 8100, configurable in Preferences) | no |
-| **Docker Compose** | `https://localhost:443` (Caddy with self-signed cert) | yes (use `--insecure` to skip verify) |
+| **Docker Compose** | `https://localhost:443` (Caddy's local CA) | yes (`--ca-cert` with Caddy's root; `--insecure` is loopback-only) |
 
 Find your `api_port` if you've changed the default:
 
@@ -117,7 +117,10 @@ Set env vars for the sweep:
 export HC_API_BASE="http://localhost:8100"
 
 # OR Docker Compose
-# export HC_API_BASE="https://localhost"   # then add --insecure to sweep invocations
+# export HC_API_BASE="https://localhost"
+# docker compose cp gateway:/data/caddy/pki/authorities/local/root.crt ./caddy-root.crt
+# then add --ca-cert ./caddy-root.crt to sweep invocations. --insecure skips verification and is
+# refused unless HC_API_BASE is a loopback host (#665).
 
 export ANTHROPIC_API_KEY="sk-ant-..."
 export OPENAI_API_KEY="sk-proj-..."             # the judge

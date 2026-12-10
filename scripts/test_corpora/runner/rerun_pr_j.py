@@ -33,6 +33,8 @@ from typing import Any
 
 import yaml
 
+from scripts.test_corpora.runner.client import add_tls_arguments, check_tls_arguments
+
 log = logging.getLogger("rerun_pr_j")
 
 
@@ -133,7 +135,7 @@ def rerun_populations(
                 )
 
 
-def _make_mcp_session(*, api_base: str, insecure: bool) -> Any:
+def _make_mcp_session(*, api_base: str, insecure: bool, ca_cert: Path | None = None) -> Any:
     """Construct the MCP session the same way answer_eval._live_capture_fn does.
 
     Resolves auth from env: prefer HC_API_KEY; fall back to HC_USERNAME +
@@ -151,7 +153,7 @@ def _make_mcp_session(*, api_base: str, insecure: bool) -> Any:
         raise RuntimeError(
             "rerun_pr_j needs HC_API_KEY (corpus-scoped) or HC_USERNAME + HC_PASSWORD in the environment"
         )
-    hc = HarborClerkClient(api_base, verify=not insecure)
+    hc = HarborClerkClient(api_base, insecure=insecure, ca_cert=ca_cert)
     hc.login(user, password)
     # A login token lasts 30 minutes; the session asks for the current one and re-logs in on a 401 (#681).
     return SyncMcpSession(url=mcp_url, bearer=hc.get_bearer_token, refresh_bearer=hc.refresh_bearer_token)
@@ -168,7 +170,7 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("HC_API_BASE", "https://localhost"),
         help="HC HTTPS base URL (env: HC_API_BASE, default https://localhost)",
     )
-    p.add_argument("--insecure", action="store_true", help="Skip TLS verify (self-signed dev cert)")
+    add_tls_arguments(p)
     p.add_argument(
         "--populations",
         type=Path,
@@ -180,6 +182,7 @@ def main(argv: list[str] | None = None) -> int:
         default=Path("scripts/test_corpora/groundtruth"),
     )
     args = p.parse_args(argv)
+    check_tls_arguments(p, args)
 
     workdir = args.workdir or _default_workdir()
     captures_root = workdir / "answer-eval" / "captures"
@@ -207,7 +210,7 @@ def main(argv: list[str] | None = None) -> int:
     # Lazy imports kept here so the test suite can mock provider_factory.
     from scripts.test_corpora.runner.providers import make_provider
 
-    mcp_session = _make_mcp_session(api_base=args.api_base, insecure=args.insecure)
+    mcp_session = _make_mcp_session(api_base=args.api_base, insecure=args.insecure, ca_cert=args.ca_cert)
 
     # Wrap make_provider to reset the per-question `_cited` dict between items
     # (same pattern as answer_eval._live_capture_fn). Without this, cited_doc_ids

@@ -10,14 +10,19 @@ async ``mcp`` SDK, used by the Phase 1 baseline generator.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
+import ipaddress
 import json
 import logging
+import ssl
 import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import httpx
 from tenacity import retry, stop_after_attempt, wait_exponential
@@ -311,13 +316,82 @@ class SyncMcpSession:
         pass  # each call manages its own connection lifecycle
 
 
+# ── TLS (#665) ──
+#
+# Compose's Caddy serves a certificate signed by its own local root CA. The way to talk to it is to verify against
+# that root (--ca-cert). --insecure, which checks no certificate at all, is for a loopback host only: off loopback
+# it would let anyone on the path read the login and the corpus.
+
+
+class InsecureTLSRefused(ValueError):
+    """``--insecure`` was asked for a host that is not loopback."""
+
+
+def is_loopback_url(url: str) -> bool:
+    """Whether ``url``'s host is ``localhost`` or a loopback address (``127.0.0.0/8``, ``::1``)."""
+    host = (urlsplit(url).hostname or "").lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def tls_verify(api_base: str, *, insecure: bool = False, ca_cert: str | Path | None = None) -> bool | ssl.SSLContext:
+    """The ``verify`` the client gives httpx for ``api_base``.
+
+    ``ca_cert``: verify against that CA bundle (Caddy's local root). ``insecure``: no check, for a loopback
+    host only (``InsecureTLSRefused`` otherwise). Neither: the system's trust store.
+    """
+    if insecure and ca_cert:
+        raise ValueError("--insecure and --ca-cert are exclusive: --ca-cert verifies, --insecure does not")
+    if ca_cert:
+        return ssl.create_default_context(cafile=str(ca_cert))
+    if insecure:
+        if not is_loopback_url(api_base):
+            raise InsecureTLSRefused(
+                f"--insecure is refused for {urlsplit(api_base).hostname or api_base!r}: it is allowed for a "
+                "loopback host only (localhost, 127.0.0.1, ::1). Pass --ca-cert with the server's CA instead (#665)."
+            )
+        return False
+    return True
+
+
+def add_tls_arguments(parser: argparse.ArgumentParser) -> None:
+    """``--ca-cert`` and ``--insecure``, the same on every entry point that talks to Harbor Clerk."""
+    parser.add_argument(
+        "--ca-cert",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="verify the server against this CA certificate (PEM), e.g. Caddy's local root CA; the recommended "
+        "way to reach a self-signed instance",
+    )
+    parser.add_argument(
+        "--insecure",
+        action="store_true",
+        help="skip TLS certificate verification; refused unless --api-base is a loopback host",
+    )
+
+
+def check_tls_arguments(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Refuse a bad TLS combination at the command line, before anything runs or spends."""
+    try:
+        tls_verify(args.api_base, insecure=args.insecure, ca_cert=args.ca_cert)
+    except (OSError, ValueError) as exc:  # ValueError covers InsecureTLSRefused; OSError a CA file that will not load
+        parser.error(str(exc))
+
+
 class HarborClerkClient:
     def __init__(
         self,
         base_url: str,
         api_key: str | None = None,
         transport: httpx.BaseTransport | None = None,
-        verify: bool = True,
+        *,
+        insecure: bool = False,
+        ca_cert: str | Path | None = None,
         timeout_seconds: float = 30.0,
     ):
         headers: dict[str, str] = {}
@@ -327,7 +401,7 @@ class HarborClerkClient:
             base_url=base_url,
             headers=headers,
             transport=transport,
-            verify=verify,
+            verify=tls_verify(base_url, insecure=insecure, ca_cert=ca_cert),
             timeout=timeout_seconds,
         )
 

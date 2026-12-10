@@ -19,7 +19,7 @@ Prerequisite: Harbor Clerk is running locally as the macOS Server menubar app. A
 | Setup              | URL                                                             | TLS?                    |
 | ------------------ | --------------------------------------------------------------- | ----------------------- |
 | **macOS native**   | `http://localhost:8100` (default; check Preferences if changed) | no                      |
-| **Docker Compose** | `https://localhost:443` (Caddy + self-signed)                   | yes — pass `--insecure` |
+| **Docker Compose** | `https://localhost:443` (Caddy's local CA)                      | yes — pass `--ca-cert`  |
 
 The harness has its own `pyproject.toml` and venv (separate from Harbor
 Clerk's main venv, since it needs different deps — `anthropic`, `mcp`,
@@ -38,7 +38,7 @@ cd /path/to/mcp-gateway
 uv --project scripts/test_corpora run python -m scripts.test_corpora.runner.sweep \
     --run-id 2026-05-05-full \
     --workdir ~/Library/Application\ Support/Harbor\ Clerk/test-corpora
-    # add --insecure if you're on Docker Compose with Caddy's self-signed cert
+    # on Docker Compose add --ca-cert ./caddy-root.crt (see "TLS" below)
 ```
 
 First-time setup (one-time per fresh harness venv):
@@ -316,7 +316,7 @@ These are known footguns surfaced during the build-out:
 - **Enron HuggingFace dataset.** `corbt/enron-emails` may not exist or may have a different layout. Alternates: `snoop2head/enron_aeslc_emails`. Edit `_download_corpus` in `corpora/enron.py` if the real download fails.
 - **Synthetic generation cost.** Default produces ~280 documents via Sonnet 4.6, costing roughly $3-5 in API spend. Run a small subset first (e.g. `synthetic.acquire(workdir, doc_counts={"invoice": 5}, ocr_subset_count=0)`) to spot-check tone and structure before committing to the full set.
 - **spaCy entity-overlap test.** `test_entity_overlap_english` requires `en_core_web_sm` to be installed in whichever venv pytest uses. If it fails with `ModuleNotFoundError`, install the model: `uv run python -m spacy download en_core_web_sm`. Harbor Clerk's main venv already has it; the harness's own venv may not.
-- **Self-signed TLS.** Pass `--insecure` only if you're running Harbor Clerk via Docker Compose (Caddy + self-signed cert). The macOS native app serves plain HTTP on `localhost:<api_port>` — `--insecure` is a no-op there but harmless.
+- **TLS.** Docker Compose's Caddy signs its certificate with its own local root CA. Copy that root out of the `caddy_data` volume and verify against it: `docker compose cp gateway:/data/caddy/pki/authorities/local/root.crt ./caddy-root.crt`, then pass `--ca-cert ./caddy-root.crt` (`SSL_CERT_FILE=./caddy-root.crt` does the same for the MCP sessions, which take no flag). `--insecure` skips verification altogether and is refused unless `--api-base` is a loopback host (`localhost`, `127.0.0.1`, `::1`); against any other host it would hand the login and the corpus to whoever is on the path (#665). The macOS native app serves plain HTTP on `localhost:<api_port>`, so neither flag applies there.
 - **Model-switch warmup.** Each `activate_model()` triggers llama-server to (re)load weights. For a 22 GB model this takes 30-60 s before queries can succeed. The harness's `wait_for_model_ready` polls until ready, but the first cell of a new model still pays this cost.
 
 ## Running the test suite
