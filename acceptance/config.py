@@ -124,7 +124,7 @@ def load_config() -> AcceptanceConfig:
             f"HC_ACCEPTANCE_CONFIG_JSON only makes sense for a loopback instance; {api_base} cannot read this file"
         )
 
-    if os.environ.get("HC_INSECURE", "").strip():
+    if _flag("HC_INSECURE"):
         # Retired (#665): the suite verifies every certificate. Failing here beats a TLS error mid-run.
         pytest.fail("HC_INSECURE is no longer supported: TLS is always verified. Set HC_CA_CERT to the instance's CA")
     ca_cert = _ca_cert_from_env()

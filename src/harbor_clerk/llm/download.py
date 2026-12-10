@@ -209,7 +209,9 @@ def download_model(model_id: str) -> Path:
         _publish_progress(
             model_id,
             "error",
-            error=public_error(e, what=f"Download of {log_safe(model_id)}", log=logger, code=download_failure(e)),
+            error=public_error(
+                e, what=f"Download of {log_safe(model_id)}", log=logger, traceback=True, code=download_failure(e)
+            ),
         )
         raise
 

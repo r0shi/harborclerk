@@ -288,3 +288,11 @@ def test_the_cli_subprocess_gets_the_ca_cert(tmp_path: Path) -> None:
     env = access.cli_env("https://mini.local:8443", "hc_new", ca_cert=tmp_path / "root.crt")
     assert env["HARBOR_CLERK_CA_CERT"] == str(tmp_path / "root.crt")
     assert "HARBOR_CLERK_INSECURE_SKIP_VERIFY" not in env
+
+
+@pytest.mark.parametrize("value", ["0", "false", "no", ""])
+def test_the_retired_insecure_switch_only_fails_the_run_when_true(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: str
+) -> None:
+    _tls_env(monkeypatch, tmp_path, "https://localhost:8443", HC_INSECURE=value)
+    assert config.load_config().verify is True

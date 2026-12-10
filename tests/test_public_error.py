@@ -293,3 +293,31 @@ def test_a_failed_model_download_says_why_without_the_exception(monkeypatch, tmp
     [entry] = [e for e in download.get_download_status() if e["model_id"] == model_id]
     assert MARKER not in json.dumps(entry) and "/Users/" not in json.dumps(entry)
     assert re.fullmatch(re.escape(reason) + r" \(ref [0-9a-f]{8}\)", entry["error"]), entry["error"]
+
+
+def test_a_failed_model_download_is_logged_once_with_its_traceback(monkeypatch, tmp_path, caplog):
+    """Review round 4: download_model logs it (public_error, with the traceback); the route no longer logs it
+    again."""
+    import logging
+
+    from harbor_clerk.api.routes import chat as chat_routes
+    from harbor_clerk.llm import download
+    from harbor_clerk.llm.models import MODELS
+
+    model_id = next(iter(MODELS))
+
+    def _refused(*_args, **_kwargs):
+        raise httpx.ConnectError("refused")
+
+    def _no_db():
+        raise RuntimeError("no database in this test")
+
+    monkeypatch.setattr(download, "_models_dir", lambda: tmp_path)
+    monkeypatch.setattr(download.httpx, "stream", _refused)
+    monkeypatch.setattr(download, "get_sync_session", _no_db)
+    monkeypatch.setattr(chat_routes, "download_model", download.download_model)
+    with caplog.at_level(logging.ERROR), pytest.raises(httpx.ConnectError):
+        download.download_model(model_id)
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1 and errors[0].exc_info is not None
+    assert "Background model download failed" not in __import__("inspect").getsource(chat_routes)
