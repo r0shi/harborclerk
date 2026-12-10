@@ -23,6 +23,7 @@ from harbor_clerk.api.schemas.languages import (
     RemoveResponse,
     ToolStatus,
 )
+from harbor_clerk.api.scope import redact_path_tokens
 from harbor_clerk.db import get_session
 from harbor_clerk.lang_packs.manager import (
     download_artifact,
@@ -140,7 +141,9 @@ async def install_language_tools(
             InstallToolResult(
                 tool=tool.value,
                 status=result.status,
-                error=result.error,
+                # The reason is the point (a checksum mismatch, a download refused), so it stays; an OSError
+                # from writing the pack names a path under the data directory, which the response does not.
+                error=redact_path_tokens(result.error) if result.error else result.error,
             )
         )
         if result.status == "failed":

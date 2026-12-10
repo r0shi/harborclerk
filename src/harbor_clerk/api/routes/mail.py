@@ -26,6 +26,7 @@ from harbor_clerk.api.schemas.mail import (
     WatchedLabelCreate,
     WatchedLabelResponse,
 )
+from harbor_clerk.api.scope import redact_path_tokens
 from harbor_clerk.db import get_session
 from harbor_clerk.error_text import describe_error, message_or_type
 from harbor_clerk.log_setup import log_safe
@@ -168,8 +169,11 @@ async def test_mail_account(
         return TestConnectionResponse(success=False, error=detail)
     except Exception as exc:
         # Network errors, timeouts, etc. — don't change account status
-        # (the account isn't broken, just unreachable right now).
-        return TestConnectionResponse(success=False, error=f"connection failed: {describe_error(exc)}")
+        # (the account isn't broken, just unreachable right now). The reason is the point of this admin
+        # diagnostic, so it stays (describe_error: type and message, never a traceback); a path in it does not.
+        return TestConnectionResponse(
+            success=False, error=f"connection failed: {redact_path_tokens(describe_error(exc))}"
+        )
     finally:
         # One close for every exit — success, auth failure, network error, and
         # cancellation. AuthError comes from login(), after connect() completed

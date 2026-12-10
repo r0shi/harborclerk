@@ -384,3 +384,38 @@ async def test_test_connection_closes_the_socket_on_auth_failure(client, admin_u
     assert resp.json()["success"] is False
 
     assert logouts, "auth failure returned without closing the connection it opened"
+
+
+async def test_a_connection_failure_keeps_its_reason_without_the_path(client, admin_user, admin_token, monkeypatch):
+    """The test-connection error is an admin diagnostic whose point is the reason, so it keeps describe_error
+    (type and message, never a traceback), with any host path redacted (CWE-209, review round 1)."""
+    from harbor_clerk.api.routes import mail
+
+    class _FailingConnection:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def connect(self):
+            raise FileNotFoundError(2, "No such file or directory", "/Users/someone/certs/imap-ca.pem")
+
+        async def logout(self):
+            return None
+
+    body = {
+        "display_name": "path-check",
+        "provider": "generic",
+        "imap_host": "imap.example.com",
+        "imap_port": 993,
+        "imap_username": "path@example.com",
+        "app_password": "irrelevant",
+    }
+    account_id = (await client.post("/api/mail/accounts", json=body, headers=auth_header(admin_token))).json()[
+        "account_id"
+    ]
+    monkeypatch.setattr(mail, "IMAPConnection", _FailingConnection)
+
+    resp = await client.post(f"/api/mail/accounts/{account_id}/test", headers=auth_header(admin_token))
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["success"] is False
+    assert "Users/someone" not in resp.text and "Traceback" not in resp.text
+    assert resp.json()["error"] == "connection failed: FileNotFoundError: [Errno 2] No such file or directory: [path]"
