@@ -28,6 +28,7 @@ REFUSED = [
     "//other.example/cb",  # scheme-relative
     "/\\other.example/cb",  # a backslash some parsers read as a slash
     "https:\\\\other.example\\cb",
+    "https://other.example\\.client.example/cb",  # Python reads one host here, a browser another
     "javascript:void(0)",
     "JavaScript:void(0)",
     "data:text/html,hello",
