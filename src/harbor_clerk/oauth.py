@@ -196,6 +196,7 @@ def redirect_with(uri: str, params: dict[str, str]) -> str:
 # the time and the authorize request it was issued for. A POST must carry both, within the lifetime.
 CONSENT_CSRF_COOKIE = "hc_oauth_csrf"  # the prefix: each authorize request has its own cookie
 CONSENT_CSRF_MAX_AGE_SECONDS = 600
+_CONSENT_CSRF_TIME_DIGITS = 12  # a Unix time in seconds, with room to spare
 _CONSENT_CSRF_DOMAIN = b"harbor-clerk oauth consent csrf v1\0"
 
 
@@ -229,7 +230,12 @@ def consent_csrf_valid(
     if not cookie_nonce or not token:
         return False
     issued_text, _, mac = token.partition(".")
-    if not issued_text.isdigit() or not mac:
+    # ASCII digits only ("²".isdigit() is True, and int() refuses it), and a Unix time's length: a long digit
+    # string overflows the float subtraction or hits int()'s digit limit. Anything else is just invalid (403).
+    if (
+        not (issued_text.isascii() and issued_text.isdigit() and len(issued_text) <= _CONSENT_CSRF_TIME_DIGITS)
+        or not mac
+    ):
         return False
     issued_at = int(issued_text)
     age = (time.time() if now is None else now) - issued_at

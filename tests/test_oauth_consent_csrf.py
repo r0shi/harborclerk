@@ -30,6 +30,11 @@ FIELDS = ("cid", GOOD, "st", "mcp", CHALLENGE, "S256")
 # ── the token itself ──
 
 
+# Times that are not a short run of ASCII digits (review round 3): "²".isdigit() is True and int() refuses it, and
+# a long digit string overflows the float subtraction or hits int()'s digit limit. Each was a 500 with a traceback.
+UNPARSEABLE_TOKENS = ("².x", "9" * 400 + ".x", "9" * 5000 + ".x", "1234567890123.x")
+
+
 def test_a_token_is_valid_for_its_cookie_and_request():
     nonce, token = issue_consent_csrf(FIELDS)
     assert consent_csrf_valid(nonce, token, FIELDS)
@@ -49,6 +54,7 @@ def test_a_token_is_valid_for_its_cookie_and_request():
         lambda n, t, f: (n, t, (f[0], "https://other.example/cb", *f[2:])),  # another redirect target
         lambda n, t, f: (n, t, (*f[:2], "other-state", *f[3:])),
         lambda n, t, f: (n, t, (*f[:4], "other-challenge", f[5])),
+        *(lambda n, t, f, bad=bad: (n, bad, f) for bad in UNPARSEABLE_TOKENS),
     ],
 )
 def test_anything_else_is_refused(mutate):
@@ -246,3 +252,13 @@ async def test_finishing_one_flow_leaves_the_other_flows_cookie(client, db_sessi
     deleted = [h for h in resp.headers.get_list("set-cookie") if CONSENT_CSRF_COOKIE in h]
     assert len(deleted) == 1, deleted
     assert len([c for c in client.cookies if c.startswith(CONSENT_CSRF_COOKIE)]) == 1
+
+
+@pytest.mark.parametrize("token", UNPARSEABLE_TOKENS)
+@pytest.mark.parametrize("action", ["deny", "authorize"])
+async def test_an_unparseable_token_is_a_403_not_a_500(client, db_session, admin_user, action, token):
+    client_id = await _client_id(db_session)
+    await _open_consent(client, client_id)
+    resp = await client.post("/oauth/authorize", data=_admin_form(client_id, admin_user, action, csrf_token=token))
+    assert resp.status_code == 403, resp.text
+    assert "Traceback" not in resp.text and "location" not in resp.headers
