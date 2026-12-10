@@ -1,9 +1,12 @@
 """OAuth 2.1 authorization server core — tokens, codes, PKCE, client registration."""
 
 import hashlib
+import ipaddress
+import re
 import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
+from urllib.parse import urlencode, urlsplit
 
 from authlib.oauth2.rfc7636 import create_s256_code_challenge
 from sqlalchemy import select, update
@@ -47,6 +50,92 @@ def _verify_code_challenge(verifier: str, challenge: str, method: str) -> bool:
     if method != "S256":
         return False
     return secrets.compare_digest(create_s256_code_challenge(verifier), challenge)
+
+
+# ---------------------------------------------------------------------------
+# Redirect URIs
+# ---------------------------------------------------------------------------
+
+# Schemes a browser would run, read locally or render inline rather than hand to a client.
+_FORBIDDEN_REDIRECT_SCHEMES = frozenset({"javascript", "vbscript", "data", "blob", "file", "filesystem", "about"})
+_SCHEME_RE = re.compile(r"[a-z][a-z0-9+.-]*")
+_REDIRECT_URI_MAX_CHARS = 2000
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def redirect_uri_problem(uri: object) -> str | None:
+    """Why ``uri`` cannot be a registered redirect URI, or None when it can.
+
+    An OAuth redirect URI is absolute (RFC 6749 §3.1.2), so a same-origin path
+    is not one. Allowed: ``https`` to any host, ``http`` to a loopback host only
+    (RFC 8252 §7.3), and a native app's private-use scheme (RFC 8252 §7.1, e.g.
+    ``cursor://``). Refused: anything relative or scheme-relative (``//host``),
+    a backslash, whitespace or control character (parsers disagree on them), a
+    fragment, credentials in the authority, and a scheme a browser would execute
+    or read locally (``javascript:``, ``data:``, ``file:``...).
+    """
+    if not isinstance(uri, str) or not uri:
+        return "not a string"
+    if len(uri) > _REDIRECT_URI_MAX_CHARS:
+        return "too long"
+    if "\\" in uri or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in uri):
+        return "contains a backslash, whitespace or a control character"
+    try:
+        parts = urlsplit(uri)
+        host = parts.hostname or ""
+    except ValueError:
+        return "not a URI"
+    scheme = parts.scheme.lower()
+    if not scheme or not _SCHEME_RE.fullmatch(scheme):
+        return "not absolute"
+    if scheme in _FORBIDDEN_REDIRECT_SCHEMES:
+        return f"the {scheme}: scheme is not allowed"
+    if "#" in uri:
+        return "has a fragment"
+    if "@" in parts.netloc:
+        return "has credentials in it"
+    if scheme in ("http", "https"):
+        if not host:
+            return "has no host"
+        if scheme == "http" and not _is_loopback_host(host):
+            return "http is allowed to a loopback host only"
+    return None
+
+
+def registered_redirect_uri(client: OAuthClient, requested: str) -> str | None:
+    """The client's registered redirect URI that ``requested`` names exactly, or None.
+
+    The value returned is the stored one, never the request's, and it is checked
+    again here: a client registered before registration checked its URIs is held
+    to the same rule at the point of redirecting.
+    """
+    for registered in client.redirect_uris or ():
+        if registered == requested and redirect_uri_problem(registered) is None:
+            return registered
+    return None
+
+
+def redirect_with(uri: str, params: dict[str, str]) -> str:
+    """``uri`` with ``params`` added to its query, keeping a query it already has (RFC 6749 §4.1.2).
+
+    ``uri`` is a registered one, so it has no fragment: a ``?`` in it starts its query.
+    Appended, never parsed and rebuilt, so the parameters cannot change where it points.
+    """
+    if "?" not in uri:
+        separator = "?"
+    elif uri.endswith(("?", "&")):
+        separator = ""
+    else:
+        separator = "&"
+    return f"{uri}{separator}{urlencode(params)}"
 
 
 # ---------------------------------------------------------------------------

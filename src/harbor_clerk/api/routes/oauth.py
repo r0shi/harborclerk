@@ -5,7 +5,6 @@ import logging
 import uuid
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -23,8 +22,11 @@ from harbor_clerk.oauth import (
     create_authorization_code,
     get_client,
     issue_tokens,
+    redirect_uri_problem,
+    redirect_with,
     refresh_access_token,
     register_client,
+    registered_redirect_uri,
     revoke_token,
     verify_client_secret,
 )
@@ -181,6 +183,14 @@ async def oauth_register(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="redirect_uris is required and must be a non-empty list",
         )
+    for position, uri in enumerate(redirect_uris):
+        problem = redirect_uri_problem(uri)
+        if problem is not None:
+            # The URI itself is not echoed back.
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"redirect_uris[{position}] is not allowed: {problem}",
+            )
 
     client, raw_secret = await register_client(
         session,
@@ -234,7 +244,8 @@ async def oauth_authorize_get(
     client = await get_client(session, cid)
     if client is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unknown client_id")
-    if redirect_uri not in client.redirect_uris:
+    target = registered_redirect_uri(client, redirect_uri)
+    if target is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="redirect_uri not registered")
     if response_type != "code":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported response_type")
@@ -248,7 +259,7 @@ async def oauth_authorize_get(
             client_name=client.client_name or "",
             scope=scope,
             client_id=client_id,
-            redirect_uri=redirect_uri,
+            redirect_uri=target,
             state=state,
             code_challenge=code_challenge,
             code_challenge_method=code_challenge_method,
@@ -278,13 +289,14 @@ async def oauth_authorize_post(
     client = await get_client(session, cid)
     if client is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unknown client_id")
-    if redirect_uri not in client.redirect_uris:
+    # Every redirect below goes to the stored, checked URI, never to the request's string.
+    target = registered_redirect_uri(client, redirect_uri)
+    if target is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="redirect_uri not registered")
 
     # Deny → redirect with error
     if action == "deny":
-        params = urlencode({"error": "access_denied", "state": state})
-        return RedirectResponse(url=f"{redirect_uri}?{params}", status_code=302)
+        return RedirectResponse(url=redirect_with(target, {"error": "access_denied", "state": state}), status_code=302)
 
     # Authorize → authenticate user
     result = await session.execute(select(User).where(User.email == email))
@@ -295,7 +307,7 @@ async def oauth_authorize_post(
                 client_name=client.client_name or "",
                 scope=scope,
                 client_id=client_id,
-                redirect_uri=redirect_uri,
+                redirect_uri=target,
                 state=state,
                 code_challenge=code_challenge,
                 code_challenge_method=code_challenge_method,
@@ -310,7 +322,7 @@ async def oauth_authorize_post(
                 client_name=client.client_name or "",
                 scope=scope,
                 client_id=client_id,
-                redirect_uri=redirect_uri,
+                redirect_uri=target,
                 state=state,
                 code_challenge=code_challenge,
                 code_challenge_method=code_challenge_method,
@@ -324,15 +336,14 @@ async def oauth_authorize_post(
         session,
         client_id=cid,
         user_id=user.user_id,
-        redirect_uri=redirect_uri,
+        redirect_uri=target,
         scope=scope,
         code_challenge=code_challenge,
         code_challenge_method=code_challenge_method,
     )
     await session.commit()
 
-    params = urlencode({"code": raw_code, "state": state})
-    return RedirectResponse(url=f"{redirect_uri}?{params}", status_code=302)
+    return RedirectResponse(url=redirect_with(target, {"code": raw_code, "state": state}), status_code=302)
 
 
 # ---------------------------------------------------------------------------
