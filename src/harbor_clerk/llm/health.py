@@ -13,6 +13,8 @@ import time
 
 import httpx
 
+from harbor_clerk.log_setup import log_safe
+
 logger = logging.getLogger(__name__)
 
 _RESTART_THRESHOLD = 2
@@ -86,7 +88,7 @@ def request_llm_restart(reason: str) -> None:
     with _lock:
         _last_restart_signal = time.monotonic()
         _consecutive_5xx = 0
-    logger.info("Explicit llama-server restart requested: %s", reason)
+    logger.info("Explicit llama-server restart requested: %s", log_safe(reason))
     _signal_restart()
 
 

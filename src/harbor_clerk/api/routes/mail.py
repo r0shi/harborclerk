@@ -28,6 +28,7 @@ from harbor_clerk.api.schemas.mail import (
 )
 from harbor_clerk.db import get_session
 from harbor_clerk.error_text import describe_error, message_or_type
+from harbor_clerk.log_setup import log_safe
 from harbor_clerk.mail import AuthError, IMAPConnection, discover_folders
 from harbor_clerk.models import MailAccount, WatchedLabel
 from harbor_clerk.secrets import get_cipher
@@ -143,7 +144,7 @@ async def test_mail_account(
     try:
         password = cipher.decrypt(account.app_password_ciphertext, account.key_fingerprint).decode()
     except Exception as exc:
-        logger.warning("decrypt failed for account %s: %s", account_id, exc)
+        logger.warning("decrypt failed for account %s: %s", log_safe(account_id), log_safe(exc))
         account.status = "key_mismatch"
         account.last_error = "key fingerprint does not match active master key"
         await session.commit()

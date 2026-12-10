@@ -7,8 +7,36 @@ the config file. In Docker / dev mode, logs only go to stdout.
 
 import logging
 import os
+import re
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+
+# C0 and C1 controls (ESC included, so no ANSI sequences) and the Unicode line and
+# paragraph separators, which `str.splitlines` and some log viewers treat as breaks.
+_LOG_UNSAFE_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+def _escape_control(match: re.Match[str]) -> str:
+    code = ord(match.group())
+    if code == 0x09:
+        return "\\t"
+    return f"\\x{code:02x}" if code <= 0xFF else f"\\u{code:04x}"
+
+
+def log_safe(value: object) -> str:
+    """``value`` as text that stays on one log line: a ``repr``-style escape of every control character.
+
+    For any value a request or a user supplies (a path parameter, a body field, a
+    file or tool name) interpolated into a log message: a CR or LF in it would
+    otherwise start what reads as a new, forged log record (CWE-117). Backslash
+    is escaped first, so an escaped newline and a literal ``\\n`` stay distinct.
+    Printable text, non-ASCII letters included, is unchanged.
+    """
+    text = value if isinstance(value, str) else str(value)
+    # The line breaks are replaced with `str.replace` explicitly, ahead of the general pass: CodeQL's
+    # py/log-injection query recognises exactly this form as a sanitiser.
+    text = text.replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n")
+    return _LOG_UNSAFE_RE.sub(_escape_control, text)
 
 
 def setup_logging(service_name: str, level: str = "INFO") -> None:

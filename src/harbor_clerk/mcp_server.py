@@ -15,7 +15,8 @@ from harbor_clerk.api.scope import is_human, redact_path_tokens
 from harbor_clerk.auth import API_KEY_PREFIXES, decode_token, hash_api_key
 from harbor_clerk.config import get_settings, refresh_cli_access_setting
 from harbor_clerk.db import async_session_factory
-from harbor_clerk.error_text import describe_error
+from harbor_clerk.error_text import public_error
+from harbor_clerk.log_setup import log_safe
 from harbor_clerk.mcp_discriminator import _compute_discriminator_hint
 from harbor_clerk.mcp_lookup_tools import (
     documents_by_date as _documents_by_date_impl,
@@ -526,7 +527,7 @@ class ScopedFastMCP(FastMCP):
                 logger.warning(
                     "Rate limit exceeded for key %s on MCP tool %s (retry_after=%ds)",
                     principal.id,
-                    name,
+                    log_safe(name),
                     retry_after,
                 )
                 try:
@@ -3232,7 +3233,7 @@ async def kb_system_health() -> str:
             await session.execute(text("SELECT 1"))
             checks["postgres"] = "ok"
         except Exception as e:
-            checks["postgres"] = f"error: {describe_error(e)}"
+            checks["postgres"] = f"error: {public_error(e, what='Postgres health check', log=logger)}"
 
     try:
         from harbor_clerk.storage import get_storage
@@ -3241,7 +3242,7 @@ async def kb_system_health() -> str:
         storage.bucket_exists("originals")
         checks["storage"] = "ok"
     except Exception as e:
-        checks["storage"] = f"error: {describe_error(e)}"
+        checks["storage"] = f"error: {public_error(e, what='Storage health check', log=logger)}"
 
     # The same verdict /system/health reports: search's and the background
     # probe's evidence. Stale evidence starts a probe; evidence past the

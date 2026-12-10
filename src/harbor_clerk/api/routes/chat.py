@@ -55,6 +55,7 @@ from harbor_clerk.llm.models import (
     system_ram_bytes,
 )
 from harbor_clerk.llm.tools import summarize_tool_result
+from harbor_clerk.log_setup import log_safe
 from harbor_clerk.models.chat_message import ChatMessage
 from harbor_clerk.models.conversation import Conversation
 
@@ -392,7 +393,7 @@ async def start_model_download(
         try:
             download_model(model_id)
         except Exception:
-            logger.exception("Background model download failed for %s", model_id)
+            logger.exception("Background model download failed for %s", log_safe(model_id))
 
     asyncio.get_running_loop().run_in_executor(None, _download_with_logging)
 

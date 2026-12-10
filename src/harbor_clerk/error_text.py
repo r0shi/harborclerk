@@ -21,21 +21,57 @@ why an investigation went looking for a crash that had not happened.
 The worker path matters more than the health path: `worker/entry.py` writes its
 rendering into `ingestion_jobs.error` and `documents.error`, which is what a
 user sees as the reason a document failed.
+
+The health, stats, migration and model-download responses do not carry that
+rendering: they carry `public_error`, a stable code (which still names a
+timeout) and a reference to the log line holding the detail.
 """
 
 from __future__ import annotations
 
-# Bound for the one caller with an unauthenticated reader: /api/system/health
-# has no auth dependency, and a SQLAlchemy OperationalError stringifies with the
-# failing statement and connection detail. This is a length bound, not
-# redaction: it limits how much leaks, it does not make the prefix safe to
-# publish. Anything genuinely secret must not reach an exception message.
-#
-# Deliberately NOT applied to `kb_system_health` or /system/stats: both are
-# admin-gated (api/scope.py strips kb_system_health from every API key
-# regardless of tier; /system/stats has require_admin), so a full message there
-# is a diagnostic, not a leak.
+import logging
+import uuid
+
+import httpx
+
+# Bound on the embedder detail `query_embed_health` records for /api/system/health,
+# which has no auth dependency. That detail is a type name and an HTTP status, never
+# exception text: a response carries `public_error`, below, for an exception.
 HEALTH_DETAIL_LIMIT = 200
+
+
+def error_code(exc: BaseException) -> str:
+    """A stable code for the kind of failure ``exc`` is, from a fixed vocabulary, never its text.
+
+    ``timeout`` and ``unreachable`` keep what the health surfaces exist to say (a
+    timed-out embedder once read as a bare ``"error: "``, see the module docstring);
+    everything else is ``failed``.
+    """
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return "timeout"
+    if isinstance(exc, (ConnectionError, httpx.NetworkError)):
+        return "unreachable"
+    return "failed"
+
+
+def error_ref() -> str:
+    """A fresh reference that ties a response's generic error to the log line with its detail."""
+    return uuid.uuid4().hex[:8]
+
+
+def public_error(exc: BaseException, *, what: str, log: logging.Logger, traceback: bool = False) -> str:
+    """The text an HTTP or MCP response may carry for ``exc``: ``"<code> (ref <id>)"``.
+
+    Exception text is for the server log, not a response (CWE-209): a SQLAlchemy
+    error carries the statement and the connection detail, an OSError a path, and
+    a subprocess its traceback, and an admin-only route is still reachable from
+    the network. The full ``describe_error`` goes to ``log`` under a fresh
+    reference that the response quotes, so an operator can find it; with the
+    traceback too when ``traceback`` (not for a check that runs on every poll).
+    """
+    ref = error_ref()
+    log.error("%s failed [ref %s]: %s", what, ref, describe_error(exc), exc_info=exc if traceback else None)
+    return f"{error_code(exc)} (ref {ref})"
 
 
 def message_or_type(exc: BaseException) -> str:

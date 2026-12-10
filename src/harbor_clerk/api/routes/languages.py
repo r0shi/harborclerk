@@ -31,6 +31,7 @@ from harbor_clerk.lang_packs.manager import (
     remove_language,
 )
 from harbor_clerk.languages import LANGUAGES, Tool
+from harbor_clerk.log_setup import log_safe
 from harbor_clerk.models import User
 
 logger = logging.getLogger(__name__)
@@ -145,9 +146,9 @@ async def install_language_tools(
         if result.status == "failed":
             logger.warning(
                 "Language pack install failed: %s/%s — %s",
-                lang_code,
+                log_safe(lang_code),
                 tool.value,
-                result.error,
+                log_safe(result.error),
             )
     return InstallResponse(results=results)
 

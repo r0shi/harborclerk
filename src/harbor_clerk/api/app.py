@@ -30,6 +30,7 @@ from harbor_clerk.api.routes.users import router as users_router
 from harbor_clerk.api.routes.watch import router as watch_router
 from harbor_clerk.config import get_settings
 from harbor_clerk.db_health import panic_on_sentinel_mismatch
+from harbor_clerk.log_setup import log_safe
 from harbor_clerk.schema_version import expected_schema_version, find_alembic_dir
 from harbor_clerk.storage import get_storage
 
@@ -98,7 +99,7 @@ async def _session_reaper_loop() -> None:
                             storage.remove_object(settings.minio_bucket, upload.minio_object_key)
                             upload.minio_object_key = ""
                         except Exception:
-                            logger.warning("Reaper: failed to delete %s", upload.minio_object_key)
+                            logger.warning("Reaper: failed to delete %s", log_safe(upload.minio_object_key))
 
                 # Mark stale research tasks as interrupted (heartbeat >5 min old)
                 from harbor_clerk.models.research_state import ResearchState

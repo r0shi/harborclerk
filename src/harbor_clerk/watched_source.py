@@ -40,6 +40,8 @@ from pathlib import Path
 
 from sqlalchemy import Select, select
 
+from harbor_clerk.log_setup import log_safe
+
 logger = logging.getLogger(__name__)
 
 
@@ -149,7 +151,9 @@ def repaired_source_path(current: str | None, folder_path: str, relative_path: s
     except (OSError, ValueError):
         inside = False
     if not inside or not is_file_exact_case(canonical, folder_path):
-        logger.warning("watched file %s is not present inside its folder; source_path left unchanged", relative_path)
+        logger.warning(
+            "watched file %s is not present inside its folder; source_path left unchanged", log_safe(relative_path)
+        )
         return None
     try:
         alias = bool(current) and (
@@ -159,7 +163,8 @@ def repaired_source_path(current: str | None, folder_path: str, relative_path: s
         alias = False
     if not alias:
         logger.info(
-            "watched file %s: replacing a source_path that did not name it with its canonical path", relative_path
+            "watched file %s: replacing a source_path that did not name it with its canonical path",
+            log_safe(relative_path),
         )
     return canonical
 
@@ -406,7 +411,7 @@ def log_read_error(exc: OSError, doc_id, path: str) -> str:
     """
     name = errno_name(exc)
     level = logging.INFO if exc.errno == errno.ENOENT else logging.WARNING
-    logger.log(level, "reading the watched file of doc %s failed (%s): %s", doc_id, name, path)
+    logger.log(level, "reading the watched file of doc %s failed (%s): %s", log_safe(doc_id), name, log_safe(path))
     return name
 
 

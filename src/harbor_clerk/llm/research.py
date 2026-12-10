@@ -31,6 +31,7 @@ from harbor_clerk.llm.research_prompts import (
     render_verifier_user,
 )
 from harbor_clerk.llm.tools import execute_tool
+from harbor_clerk.log_setup import log_safe
 from harbor_clerk.models.chat_message import ChatMessage
 from harbor_clerk.models.conversation import Conversation
 from harbor_clerk.models.document import Document
@@ -836,7 +837,7 @@ async def _search_fan_out_steps(
                     offset += len(hits)
                     has_more = bool(page_result.get("has_more"))
                 except Exception:
-                    logger.debug("Pagination failed for query: %s offset=%d", query_text, offset)
+                    logger.debug("Pagination failed for query: %s offset=%d", log_safe(query_text), offset)
                     has_more = False
                 searches_done += 1
                 if not has_more:

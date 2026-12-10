@@ -10,8 +10,9 @@ from sqlalchemy import text
 
 from harbor_clerk.config import get_settings
 from harbor_clerk.db_sync import get_sync_session
-from harbor_clerk.error_text import describe_error
+from harbor_clerk.error_text import public_error
 from harbor_clerk.llm.models import MODELS, get_model
+from harbor_clerk.log_setup import log_safe
 
 logger = logging.getLogger(__name__)
 
@@ -179,7 +180,10 @@ def download_model(model_id: str) -> Path:
         # Clean up partial download
         if part_file.is_file():
             part_file.unlink()
-        _publish_progress(model_id, "error", error=describe_error(e))
+        # The progress stream is a response: it carries a code and a log reference, not the exception's text.
+        _publish_progress(
+            model_id, "error", error=public_error(e, what=f"Download of {log_safe(model_id)}", log=logger)
+        )
         raise
 
     finally:

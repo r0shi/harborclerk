@@ -31,6 +31,7 @@ from harbor_clerk.audit import log_audit
 from harbor_clerk.config import get_settings
 from harbor_clerk.db import get_session
 from harbor_clerk.document_failure import explain_failure
+from harbor_clerk.log_setup import log_safe
 from harbor_clerk.models import (
     Chunk,
     Document,
@@ -873,7 +874,7 @@ async def download_document(
     try:
         state = await watched_state_async(session, doc)
     except SQLAlchemyError:
-        logger.warning("watched-file lookup failed for doc %s", doc_id, exc_info=True)
+        logger.warning("watched-file lookup failed for doc %s", log_safe(doc_id), exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Source file temporarily unavailable; try again.",

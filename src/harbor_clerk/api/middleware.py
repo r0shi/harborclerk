@@ -11,6 +11,8 @@ import logging
 import re
 import time
 
+from harbor_clerk.log_setup import log_safe
+
 logger = logging.getLogger(__name__)
 
 # Replace UUID-shaped path segments with {id}
@@ -111,7 +113,7 @@ class ApiKeyRequestLogMiddleware:
                 logger.warning(
                     "Rate limit exceeded for key %s on REST %s (retry_after=%ds)",
                     key_id,
-                    endpoint,
+                    log_safe(endpoint),
                     retry_after,
                 )
                 # Log the rate-limited request

@@ -32,6 +32,7 @@ from harbor_clerk.audit import log_audit
 from harbor_clerk.config import Settings, get_settings
 from harbor_clerk.db import get_session
 from harbor_clerk.file_types import ALLOWED_EXTENSIONS, is_excalidraw
+from harbor_clerk.log_setup import log_safe
 from harbor_clerk.models import Document, Upload, UploadSession
 from harbor_clerk.models.enums import PipelineStatus
 from harbor_clerk.storage import get_storage
@@ -766,7 +767,7 @@ async def cancel_session(
             try:
                 storage.remove_object(settings.minio_bucket, upload.minio_object_key)
             except Exception:
-                logger.warning("Failed to delete temp file %s", upload.minio_object_key)
+                logger.warning("Failed to delete temp file %s", log_safe(upload.minio_object_key))
         upload.status = "cancelled"
 
     us.status = "cancelled"

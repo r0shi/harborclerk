@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from harbor_clerk.db_sync import get_sync_session
 from harbor_clerk.events import publish_job_event
+from harbor_clerk.log_setup import log_safe
 from harbor_clerk.models import Document, IngestionJob
 from harbor_clerk.models.enums import JobStage, JobStatus, PipelineStatus
 
@@ -491,7 +492,7 @@ def enqueue_stage(doc_id: uuid.UUID, stage: JobStage, *, priority: int = 0) -> N
         session.close()
 
     publish_job_event(doc_id, stage.value, "queued", filename=filename)
-    logger.info("Enqueued %s for doc %s on queue %s", stage.value, doc_id, queue_name)
+    logger.info("Enqueued %s for doc %s on queue %s", stage.value, log_safe(doc_id), queue_name)
 
 
 # Orphaned running jobs (the worker died). One definition for the status
