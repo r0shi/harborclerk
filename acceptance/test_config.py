@@ -241,9 +241,12 @@ def test_a_ca_adds_to_the_default_trust(monkeypatch: pytest.MonkeyPatch, tmp_pat
     import certifi
     import httpx
 
-    _tls_env(monkeypatch, tmp_path, "https://mini.local:8443", HC_CA_CERT=certifi.where())
+    one_root = tmp_path / "one-root.pem"  # a CA-only context would hold this one root and nothing else
+    one_root.write_text(certifi.contents().split("-----END CERTIFICATE-----")[0] + "-----END CERTIFICATE-----\n")
+    _tls_env(monkeypatch, tmp_path, "https://mini.local:8443", HC_CA_CERT=str(one_root))
     default = httpx.create_ssl_context().cert_store_stats()["x509_ca"]
-    assert config.load_config().verify.cert_store_stats()["x509_ca"] >= default > 0
+    assert default > 1
+    assert config.load_config().verify.cert_store_stats()["x509_ca"] == default
 
 
 def test_mcp_sessions_get_the_suites_verify(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
