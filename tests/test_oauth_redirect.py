@@ -42,6 +42,9 @@ PRIVATE_HTTP = [
     "http://mymac.tailnet-1234.ts.net:8080/cb",
     "http://nas/cb",  # a single label
     "http://NAS.LOCAL./cb",  # case and a trailing dot
+    "http://3232235777/cb",  # one number a browser reads as 192.168.1.1
+    "http://0xC0A80101/cb",  # the same in hex
+    "http://2130706433/cb",  # 127.0.0.1
 ]
 
 # Plain http to a public host stays refused.
@@ -54,6 +57,13 @@ PUBLIC_HTTP = [
     "http://[2001:db8::1]/cb",
     "http://local.example.com/cb",  # "local" as a label, not the suffix
     "http://evil.ts.net.example.com/cb",
+    # A numeric single label is an IPv4 literal to a browser, not a name (review round 3).
+    "http://134744072/cb",  # 8.8.8.8
+    "http://0x08080808/cb",  # 8.8.8.8 in hex
+    "http://0/cb",  # 0.0.0.0
+    "http://08/cb",  # not a number a browser accepts (8 is not octal)
+    "http://99999999999/cb",  # beyond 2**32
+    "http://0x/cb",
 ]
 
 REFUSED = [

@@ -89,15 +89,43 @@ _PRIVATE_NETWORKS = tuple(
 _PRIVATE_NAME_SUFFIXES = (".local", ".lan", ".internal", ".home.arpa", ".ts.net")
 
 
+def _single_label_ipv4(label: str) -> ipaddress.IPv4Address | None:
+    """The IPv4 address a browser reads a one-label host as (WHATWG URL: ``134744072``, ``0x08080808``,
+    ``010`` octal, ``0``), or None when it is not a number a browser would accept."""
+    if label[:2] == "0x":
+        base, digits = 16, label[2:]
+    elif len(label) > 1 and label.startswith("0"):
+        base, digits = 8, label[1:]
+    else:
+        base, digits = 10, label
+    if len(digits) > 32:  # far beyond 2**32 in any base: refuse before converting
+        return None
+    try:
+        value = int(digits or "0", base)
+    except ValueError:
+        return None
+    return ipaddress.IPv4Address(value) if value <= 0xFFFFFFFF else None
+
+
 def _is_private_network_host(host: str) -> bool:
     """A host on the operator's own network: an IP in a private, link-local or CGNAT range, a name under a
     local-only suffix (``.local``, ``.lan``, ``.internal``, ``.home.arpa``) or the tailnet's ``.ts.net``, or a
-    single-label name. A public DNS name or a public IP is not."""
+    single-label name. A public DNS name or a public IP is not. A single label that is all digits or starts
+    with ``0x`` is not a name: a browser reads it as an IPv4 address, so it is judged as one (or refused)."""
     try:
         address = ipaddress.ip_address(host)
     except ValueError:
         name = host.rstrip(".").lower()
-        return bool(name) and ("." not in name or name.endswith(_PRIVATE_NAME_SUFFIXES))
+        if not name:
+            return False
+        if "." not in name and ((name.isascii() and name.isdigit()) or name.startswith("0x")):
+            numeric = _single_label_ipv4(name)
+            return numeric is not None and (numeric.is_loopback or _in_private_network(numeric))
+        return "." not in name or name.endswith(_PRIVATE_NAME_SUFFIXES)
+    return _in_private_network(address)
+
+
+def _in_private_network(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     return any(address in network for network in _PRIVATE_NETWORKS if network.version == address.version)
 
 
