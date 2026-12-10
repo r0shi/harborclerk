@@ -535,6 +535,10 @@ async def test_latest_orders_by_date_descending(db_session):
 
 
 @pytest.mark.asyncio
+# SQLAlchemy 2.1 deprecates `|` on op("@@") (it keeps the TSVECTOR type; a later
+# release raises) and warns on column-level distinct(): either would be an error here.
+@pytest.mark.filterwarnings("error::DeprecationWarning")
+@pytest.mark.filterwarnings("error::sqlalchemy.exc.SAWarning")
 async def test_query_filters_to_fts_matching_docs(db_session):
     cali = await _seed_doc_with_chunk(
         db_session,

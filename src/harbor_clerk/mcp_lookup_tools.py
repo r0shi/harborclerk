@@ -624,10 +624,13 @@ async def _query_documents_by_date(
     # Optional FTS filter via chunks join.
     if query:
         fts_subq = (
-            select(Chunk.doc_id.distinct())
+            select(Chunk.doc_id)
+            .distinct()
             .where(
-                Chunk.fts_en.op("@@")(websearch_tsquery("english", query))
-                | Chunk.fts_fr.op("@@")(websearch_tsquery("french", query))
+                # bool_op, not op: op("@@") keeps the TSVECTOR type, and `|` on it is
+                # deprecated in SQLAlchemy 2.1 (an InvalidRequestError in a later release).
+                Chunk.fts_en.bool_op("@@")(websearch_tsquery("english", query))
+                | Chunk.fts_fr.bool_op("@@")(websearch_tsquery("french", query))
             )
             .scalar_subquery()
         )
