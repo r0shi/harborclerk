@@ -130,6 +130,8 @@ def test_mcp_sessions_get_the_clients_verify(monkeypatch):
     session = SyncMcpSession(url="https://localhost/mcp/mcp", verify=False)
     session._http_client_factory()()
     assert built[-1]["verify"] is False
+    # mcp's own factory follows redirects; ours must too, or a proxy's redirect surfaces as a bare 3xx.
+    assert all(kwargs["follow_redirects"] is True for kwargs in built)
 
 
 def test_the_rest_client_exposes_its_verify_for_the_mcp_session():

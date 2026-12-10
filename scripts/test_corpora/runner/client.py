@@ -256,7 +256,8 @@ class SyncMcpSession:
     # ── async internals ──
 
     def _http_client_factory(self) -> Callable[..., httpx.AsyncClient]:
-        """The transport's ``httpx_client_factory``: its own defaults, plus this session's ``verify``."""
+        """The transport's ``httpx_client_factory``: mcp's own defaults (``create_mcp_http_client``: its
+        timeouts, and following redirects), plus this session's ``verify``."""
         verify = self._verify
 
         def factory(
@@ -268,6 +269,7 @@ class SyncMcpSession:
                 headers=headers,
                 timeout=timeout if timeout is not None else httpx.Timeout(30.0, read=300.0),
                 auth=auth,
+                follow_redirects=True,
                 verify=verify,
             )
 

@@ -115,7 +115,8 @@ against the pin, the spaCy model `en_core_web_sm` (the `entity_overlap` metric l
 answer, and a fresh venv does not have it; the check names the install command and fails whatever phases the run
 will do, since the preflight does not know them, #683), whether each model fits
 this machine (a named model that cannot load fails; with no `--models`, it only warns, since the sweep skips it),
-and the health of the instance `HC_API_BASE` names. A check that
+and the health of the instance `HC_API_BASE` names (its certificate checked as the sweep checks it: pass the
+same `--ca-cert`, or `--insecure` on loopback only). A check that
 could not look (no app bundle, not a Mac) makes the verdict `warn`, never `pass`. It changes nothing. Exit 1
 means a number taken now is not a baseline; the report carries the verdict either way. It exists because a
 Mac mini sat at thermal pressure "Sleeping", its GPU held at the lowest clock step, through weeks of

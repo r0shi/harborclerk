@@ -171,7 +171,7 @@ def test_a_registry_entry_the_harness_cannot_read_says_which_and_why(tmp_path, m
         pf.registry()
 
 
-def test_a_certificate_is_only_left_unchecked_on_loopback(monkeypatch):
+def _recording_get(monkeypatch):
     import httpx
 
     seen = {}
@@ -181,17 +181,43 @@ def test_a_certificate_is_only_left_unchecked_on_loopback(monkeypatch):
         raise httpx.ConnectError("nothing listening")
 
     monkeypatch.setattr(httpx, "get", get)
-    for url in (
-        "https://localhost/api/system/health",
-        "http://127.0.0.1:11434/api/ps",
-        "https://clerk.example.com/api",
-    ):
+    return seen
+
+
+def test_a_certificate_is_checked_unless_insecure_is_asked_for_on_loopback(monkeypatch):
+    """The same rule as the sweep (#665, review round 2): verified by default, even on loopback; --insecure
+    skips the check on loopback only; --ca-cert adds the instance's CA to the default trust."""
+    import ssl
+
+    import certifi
+
+    seen = _recording_get(monkeypatch)
+    for url in ("https://localhost/api/system/health", "https://clerk.example.com/api"):
         assert pf.fetch_json(url) is None
-    assert seen == {
-        "https://localhost/api/system/health": False,
-        "http://127.0.0.1:11434/api/ps": False,
-        "https://clerk.example.com/api": True,
-    }
+    assert seen == {"https://localhost/api/system/health": True, "https://clerk.example.com/api": True}
+
+    seen.clear()
+    assert pf.fetch_json("https://localhost/api/system/health", insecure=True) is None
+    assert seen["https://localhost/api/system/health"] is False
+    assert pf.fetch_json("https://clerk.example.com/api", insecure=True) is None  # refused: not fetched at all
+    assert "https://clerk.example.com/api" not in seen
+
+    assert pf.fetch_json("https://clerk.example.com/api", ca_cert=certifi.where()) is None
+    assert isinstance(seen["https://clerk.example.com/api"], ssl.SSLContext)
+
+
+def test_preflight_takes_the_sweeps_tls_flags(monkeypatch, capsys):
+    import certifi
+
+    seen_kw = {}
+    monkeypatch.setattr(pf, "preflight", lambda **kw: seen_kw.update(kw) or [])
+    pf.main(["--api-base", "https://localhost", "--ca-cert", certifi.where()])
+    fetch = seen_kw["fetch"]
+    assert fetch.keywords == {"insecure": False, "ca_cert": __import__("pathlib").Path(certifi.where())}
+
+    with pytest.raises(SystemExit) as info:
+        pf.main(["--api-base", "https://clerk.example.com", "--insecure"])
+    assert info.value.code == 2 and "loopback host only" in capsys.readouterr().err
 
 
 def test_the_instance_must_be_healthy_when_one_is_named(tmp_path):
