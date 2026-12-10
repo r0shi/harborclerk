@@ -163,6 +163,10 @@ def redirect_uri_problem(uri: object) -> str | None:
         return "has a fragment"
     if "@" in parts.netloc:
         return "has credentials in it"
+    # A browser decodes %2e and maps ideographic and fullwidth full stops to "." before resolving, so
+    # "evil%2ecom" or "evil。com" is a public name to it while Python sees one private-looking label.
+    if "%" in parts.netloc or not parts.netloc.isascii():
+        return "the host has a percent-escape or a non-ASCII character"
     if scheme in ("http", "https"):
         if not host:
             return "has no host"

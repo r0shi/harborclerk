@@ -77,6 +77,12 @@ REFUSED = [
     "data:text/html,hello",
     "file:///etc/hosts",
     *PUBLIC_HTTP,  # plain http to a public host
+    # An encoded host a browser decodes to a public name or address (review round 4).
+    "http://evil%2ecom/cb",
+    "http://evil\u3002com/cb",  # ideographic full stop
+    "http://evil\uff0ecom/cb",  # fullwidth full stop
+    "http://%30x08080808/",
+    "http://nas:%38%30/cb",  # a percent-escape in the port
     "https://client.example/cb#frag",
     "https://user@other.example/cb",
     "https:///cb",  # no host
@@ -249,3 +255,10 @@ async def test_a_lan_client_registered_before_the_check_still_authorizes(client,
     client_id = await _register(db_session, [lan])
     resp = await client.get("/oauth/authorize", params=_authorize_query(client_id, lan))
     assert resp.status_code == 200, resp.text
+
+
+@pytest.mark.parametrize(
+    "uri", ["http://evil%2ecom/cb", "http://evil\u3002com/cb", "http://evil\uff0ecom/cb", "http://%30x08080808/"]
+)
+def test_an_encoded_host_is_refused_for_what_it_is(uri):
+    assert redirect_uri_problem(uri) == "the host has a percent-escape or a non-ASCII character"
