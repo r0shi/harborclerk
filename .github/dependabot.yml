@@ -35,3 +35,13 @@ updates:
       # to re-evaluate. Widening this to all majors would remove the trigger.
       - dependency-name: "typescript"
         versions: ["7.0.x"]
+  # Actions in .github/workflows/. Without this entry they drifted until CI
+  # logs warned that their Node 20 runtime was being forced onto Node 24.
+  # Grouped so a week's action bumps land as one PR, not one per action.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
