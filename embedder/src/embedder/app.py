@@ -97,7 +97,7 @@ async def lifespan(app: FastAPI):
     _encode_slots = asyncio.Semaphore(MAX_CONCURRENCY)
     logger.info("Loading model: %s", MODEL_NAME)
     _model = SentenceTransformer(MODEL_NAME)
-    dim = _model.get_sentence_embedding_dimension()
+    dim = _model.get_embedding_dimension()
     logger.info("Model loaded. Embedding dimension: %d (max concurrency %d)", dim, MAX_CONCURRENCY)
     yield
     _model = None

@@ -2,9 +2,11 @@
 name = "harbor-clerk"
 version = "1.0.1"
 description = "Harbor Clerk - document dropbox with hybrid retrieval"
-# Capped below 3.15 until torch ships cp315 wheels: without the cap uv picks a
-# newer installed interpreter and the sync fails on torch (#931). Shipped
-# builds use 3.12 (macos/scripts/build-venv.sh, the Docker images).
+# Capped below 3.15 until every locked binary package ships cp315 wheels: without
+# the cap uv picks a newer installed interpreter (#931). torch has them since
+# 2.15; hdbscan (0.8.44) still does not, and builds from source only where a
+# compiler is present (#937). Shipped builds use 3.12 (macos/scripts/build-venv.sh,
+# the Docker images). Keep in step with embedder/pyproject.toml.
 requires-python = ">=3.12,<3.15"
 dependencies = [
     "fastapi>=0.137.0",  # include_router keeps the APIRouter: api/scope.py REST_ROUTE_TOOLS keys on router-relative route paths
@@ -20,7 +22,7 @@ dependencies = [
     "cryptography>=50.0.0",
     "httpx>=0.28.1",
     "PyJWT>=2.14.0",
-    "authlib>=1.6.12",
+    "authlib>=1.9.1",  # floor: the 1.9.0/1.9.1 security fixes
     "pyyaml>=6.0.0",
     "python-multipart>=0.0.27",
     "pytesseract>=0.3.13",
@@ -78,6 +80,10 @@ markers = [
 [tool.ruff]
 line-length = 120
 target-version = "py312"
+# ruff 0.17 formats Python code blocks inside Markdown by default. The docs'
+# snippets are illustrative (aligned comments, abbreviated code), so keep ruff
+# to Python files as before.
+extend-exclude = ["*.md"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM"]
@@ -95,6 +101,6 @@ ignore = [
 quote-style = "double"
 
 [tool.uv]
-# preshed 3.0.14 breaks spacy.load (OverflowError in Language.from_disk), so the
-# worker's NER models would fail to load. Lift once a fixed release is out (#934).
-constraint-dependencies = ["preshed<3.0.14"]
+# Security floors for transitive dependencies, so a partial relock cannot fall
+# back into an advisory's affected range: msgpack fixed in 1.2.3, filelock in 4.3.0.
+constraint-dependencies = ["msgpack>=1.2.3", "filelock>=4.3.0"]
