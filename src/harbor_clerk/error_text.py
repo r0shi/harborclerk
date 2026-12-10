@@ -104,7 +104,9 @@ def error_ref() -> str:
     return uuid.uuid4().hex[:8]
 
 
-def public_error(exc: BaseException, *, what: str, log: logging.Logger, traceback: bool = False) -> str:
+def public_error(
+    exc: BaseException, *, what: str, log: logging.Logger, traceback: bool = False, code: str | None = None
+) -> str:
     """The text an HTTP or MCP response may carry for ``exc``: ``"<code> (ref <id>)"``.
 
     Exception text is for the server log, not a response (CWE-209): a SQLAlchemy
@@ -113,10 +115,11 @@ def public_error(exc: BaseException, *, what: str, log: logging.Logger, tracebac
     the network. The full ``describe_error`` goes to ``log`` under a fresh
     reference that the response quotes, so an operator can find it; with the
     traceback too when ``traceback`` (not for a check that runs on every poll).
+    ``code`` replaces ``error_code(exc)`` for a caller with a finer fixed vocabulary of its own.
     """
     ref = error_ref()
     log.error("%s failed [ref %s]: %s", what, ref, describe_error(exc), exc_info=exc if traceback else None)
-    return f"{error_code(exc)} (ref {ref})"
+    return f"{code or error_code(exc)} (ref {ref})"
 
 
 def message_or_type(exc: BaseException) -> str:

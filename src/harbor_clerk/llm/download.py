@@ -1,5 +1,6 @@
 """Model download manager with concurrency guard and streaming progress."""
 
+import errno
 import json
 import logging
 import threading
@@ -10,7 +11,7 @@ from sqlalchemy import text
 
 from harbor_clerk.config import get_settings
 from harbor_clerk.db_sync import get_sync_session
-from harbor_clerk.error_text import public_error
+from harbor_clerk.error_text import error_code, public_error
 from harbor_clerk.llm.models import MODELS, get_model
 from harbor_clerk.log_setup import log_safe
 
@@ -101,6 +102,29 @@ def _publish_progress(
         logger.debug("PG NOTIFY failed (in-memory progress still works)", exc_info=True)
 
 
+# What a Hub status means to the admin reading the Models page. Constant strings only: the response says
+# which class of failure it was, never what the exception said.
+_HTTP_STATUS_REASONS = {
+    401: "HTTP 401 (gated or private)",
+    403: "HTTP 403 (gated or private)",
+    404: "HTTP 404",
+    429: "HTTP 429 (rate limited)",
+}
+
+
+def download_failure(exc: BaseException) -> str:
+    """Why a download failed, safe to show: the Hub's HTTP status, no space left, a timeout, unreachable, or
+    just ``failed`` (the log has the rest, under the reference ``public_error`` adds)."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        if status in _HTTP_STATUS_REASONS:
+            return _HTTP_STATUS_REASONS[status]
+        return "HTTP 5xx (the Hub)" if 500 <= status < 600 else "HTTP error"
+    if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+        return "no space left on device"
+    return error_code(exc)
+
+
 def get_model_path(model_id: str) -> Path | None:
     """Return the path to a downloaded model, or None if not downloaded."""
     info = get_model(model_id)
@@ -180,9 +204,12 @@ def download_model(model_id: str) -> Path:
         # Clean up partial download
         if part_file.is_file():
             part_file.unlink()
-        # The progress stream is a response: it carries a code and a log reference, not the exception's text.
+        # The progress stream is a response: it carries why, from a fixed vocabulary, and a log reference,
+        # never the exception's text. The Models page shows it as "Download failed for <model>: <this>".
         _publish_progress(
-            model_id, "error", error=public_error(e, what=f"Download of {log_safe(model_id)}", log=logger)
+            model_id,
+            "error",
+            error=public_error(e, what=f"Download of {log_safe(model_id)}", log=logger, code=download_failure(e)),
         )
         raise
 

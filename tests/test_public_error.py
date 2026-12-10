@@ -240,3 +240,56 @@ async def test_health_reports_an_unreachable_postgres_as_unreachable(client, mon
     client._transport.app.dependency_overrides[get_session] = _refused_session
     resp = await client.get("/api/system/health")
     assert re.fullmatch(r"error: unreachable \(ref [0-9a-f]{8}\)", resp.json()["checks"]["postgres"]), resp.text
+
+
+def _hub_status(status: int) -> httpx.HTTPStatusError:
+    request = httpx.Request("GET", f"https://huggingface.co/x/resolve/main/{MARKER}.gguf")
+    response = httpx.Response(status, request=request, text=f"body naming {MARKER}")
+    return httpx.HTTPStatusError(f"Client error '{status}' for url '{request.url}'", request=request, response=response)
+
+
+@pytest.mark.parametrize(
+    ("raised", "reason"),
+    [
+        (lambda: _hub_status(404), "HTTP 404"),
+        (lambda: _hub_status(401), "HTTP 401 (gated or private)"),
+        (lambda: _hub_status(403), "HTTP 403 (gated or private)"),
+        (lambda: _hub_status(429), "HTTP 429 (rate limited)"),
+        (lambda: _hub_status(503), "HTTP 5xx (the Hub)"),
+        (lambda: _hub_status(418), "HTTP error"),
+        (
+            lambda: OSError(__import__("errno").ENOSPC, "No space left on device", f"/Users/x/{MARKER}.part"),
+            "no space left on device",
+        ),
+        (lambda: httpx.ReadTimeout(f"timed out reading {MARKER}"), "timeout"),
+        (lambda: httpx.ConnectError(f"[Errno 8] nodename nor servname provided: {MARKER}"), "unreachable"),
+        (lambda: PermissionError(13, "Permission denied", f"/Users/x/{MARKER}.part"), "failed"),
+        (lambda: ValueError(f"something about {MARKER}"), "failed"),
+    ],
+)
+def test_a_failed_model_download_says_why_without_the_exception(monkeypatch, tmp_path, raised, reason):
+    """Review round 2: the Models page shows "Download failed for <model>: <this>". It names the class of
+    failure from a fixed vocabulary and the log reference, never the exception's text or a path."""
+    from harbor_clerk.llm import download
+    from harbor_clerk.llm.models import MODELS
+
+    model_id = next(iter(MODELS))
+    exc = raised()
+
+    def _failing(*_args, **_kwargs):
+        raise exc
+
+    def _no_db():
+        raise RuntimeError("no database in this test")
+
+    monkeypatch.setattr(download, "_models_dir", lambda: tmp_path)
+    monkeypatch.setattr(download.httpx, "stream", _failing)
+    monkeypatch.setattr(download, "get_sync_session", _no_db)
+    download.get_download_status()  # drain anything an earlier test left
+
+    with pytest.raises(type(exc)):
+        download.download_model(model_id)
+
+    [entry] = [e for e in download.get_download_status() if e["model_id"] == model_id]
+    assert MARKER not in json.dumps(entry) and "/Users/" not in json.dumps(entry)
+    assert re.fullmatch(re.escape(reason) + r" \(ref [0-9a-f]{8}\)", entry["error"]), entry["error"]
