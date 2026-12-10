@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 def stub_model():
     """Stub SentenceTransformer that returns deterministic 768-dim vectors."""
     model = MagicMock()
-    model.get_sentence_embedding_dimension.return_value = 768
+    model.get_embedding_dimension.return_value = 768
 
     def encode(texts, normalize_embeddings=True):
         # Return a deterministic 768-dim vector per text

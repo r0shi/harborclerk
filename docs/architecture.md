@@ -433,7 +433,7 @@ Queue subscriptions:
 | `minio` | `${MINIO_IMAGE:-}` | `server` | `minio` |
 | `postgres` | `pgvector/pgvector:pg18` | — | default |
 | `reranker` | built from `docker/reranker.Dockerfile` | — | default |
-| `tika` | `apache/tika:latest` | — | default |
+| `tika` | `apache/tika:3.3.0.0` | — | default |
 | `watcher` | built from `docker/app.Dockerfile` | `harbor-clerk-watcher` | default |
 | `worker-cpu` | built from `docker/app.Dockerfile` | worker — queues: `cpu` | default |
 | `worker-io` | built from `docker/app.Dockerfile` | worker — queues: `io` | default |

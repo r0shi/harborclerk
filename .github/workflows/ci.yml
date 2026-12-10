@@ -20,8 +20,14 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          # v9 changed the default to false. Pruning keeps the saved cache to what
+          # uv built locally; without it every save carries the prebuilt torch and
+          # nvidia-* CUDA wheels from uv.lock, gigabytes against the repo's cache
+          # quota. Same value as every other setup-uv step here.
+          prune-cache: true
       - run: uv sync --extra test
       - name: Ruff check
         run: uv run ruff check .
@@ -57,8 +63,10 @@ jobs:
     # would have been decorative on PRs without this job.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          prune-cache: true # see the python job
       # Lint/format are already covered: the `python` job's root `ruff check .`
       # includes embedder/. This job exists purely to collect the tests.
       - name: Run tests
@@ -85,8 +93,8 @@ jobs:
     # room for a cold runner without leaving room for a hang.
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 22
       # BundleResourceTests asserts frontend-dist/index.html lands in the app
@@ -147,8 +155,10 @@ jobs:
     # scripts/test_corpora/pyproject.toml.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          prune-cache: true # see the python job
       # test_entity_overlap_english really does load en_core_web_sm. It could be
       # marked requires_models and skipped, like the root job does — but that is
       # how a suite ends up green without running, which is the whole subject of
@@ -171,8 +181,8 @@ jobs:
   frontend:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 22
       - run: npm ci

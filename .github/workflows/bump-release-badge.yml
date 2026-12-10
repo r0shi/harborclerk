@@ -20,7 +20,7 @@ jobs:
       contents: write
       pull-requests: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
         with:
           ref: main
 
@@ -49,7 +49,7 @@ jobs:
 
       - name: Open pull request
         if: env.BUMPED == 'true'
-        uses: peter-evans/create-pull-request@v7
+        uses: peter-evans/create-pull-request@v8.1.3
         with:
           branch: chore/bump-release-badge-${{ env.TAG }}
           base: main

@@ -10,6 +10,7 @@ tests need to send.
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import json
 from pathlib import Path
@@ -69,9 +70,20 @@ async def _get(app, raw_path: str) -> tuple[int, dict[str, str], bytes]:
         "server": ("test", 80),
     }
     sent: dict = {"body": b""}
+    request_delivered = False
+    response_done = asyncio.Event()
 
     async def receive():
-        return {"type": "http.request", "body": b"", "more_body": False}
+        # As uvicorn does: the request once, then nothing until the response is
+        # complete (or the client leaves), then http.disconnect. FileResponse
+        # under ASGI spec < 2.4 keeps calling receive() while it streams, and
+        # BaseHTTPMiddleware raises on a second http.request (starlette 1.10).
+        nonlocal request_delivered
+        if not request_delivered:
+            request_delivered = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await response_done.wait()
+        return {"type": "http.disconnect"}
 
     async def send(msg):
         if msg["type"] == "http.response.start":
@@ -79,8 +91,10 @@ async def _get(app, raw_path: str) -> tuple[int, dict[str, str], bytes]:
             sent["headers"] = {k.decode().lower(): v.decode() for k, v in msg["headers"]}
         elif msg["type"] == "http.response.body":
             sent["body"] += msg.get("body", b"")
+            if not msg.get("more_body", False):
+                response_done.set()
 
-    await app(scope, receive, send)
+    await asyncio.wait_for(app(scope, receive, send), timeout=10)
     return sent["status"], sent["headers"], sent["body"]
 
 
