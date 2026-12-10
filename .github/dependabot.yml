@@ -1,3 +1,7 @@
+# Supply-chain cooldown on every ecosystem: a release is not proposed until it
+# is 7 days old, long enough for a compromised or broken release to be noticed
+# and pulled. Cooldown applies to version updates only; Dependabot security
+# updates are not delayed by it.
 version: 2
 updates:
   - package-ecosystem: pip
@@ -5,6 +9,8 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    cooldown:
+      default-days: 7
     ignore:
       # mcp 2.x is a major SDK line under the MCP server; moving to it is its
       # own reviewed change (#902), not a Dependabot bump (#877 widened the
@@ -17,11 +23,15 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    cooldown:
+      default-days: 7
   - package-ecosystem: npm
     directory: "/frontend"
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    cooldown:
+      default-days: 7
     ignore:
       # TypeScript 7 is held, not rejected — see #637. Our code type-checks,
       # builds and tests clean on it; typescript-eslint is what refuses to
@@ -39,11 +49,9 @@ updates:
   # logs warned that their Node 20 runtime was being forced onto Node 24.
   # Grouped so a week's action bumps land as one PR, not one per action.
   #
-  # Supply-chain cooldown: a release is not proposed until it is 7 days old,
-  # long enough for a compromised or broken tag to be noticed and pulled. The
-  # workflows name full releases (`@v7.0.1`), never a floating major (`@v7`):
-  # a floating tag moves to each new release the day it ships, which would
-  # bypass this cooldown entirely.
+  # The workflows name full releases (`@v7.0.1`), never a floating major
+  # (`@v7`): a floating tag moves to each new release the day it ships, which
+  # would bypass the cooldown entirely.
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
