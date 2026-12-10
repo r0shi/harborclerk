@@ -166,3 +166,24 @@ async def test_approve_redirects_with_a_code_to_the_registered_uri(client, db_se
     assert f"{location.scheme}://{location.netloc}{location.path}" == GOOD
     query = parse_qs(location.query)
     assert query["state"] == ["st"] and query["code"][0]
+
+
+async def test_a_registered_uri_the_rule_now_refuses_says_why(client, db_session):
+    """A client registered before the check with http to a LAN host learns what changed (review round 1)."""
+    lan = "http://192.168.1.10/cb"
+    client_id = await _register(db_session, [lan])
+    for resp in (
+        await client.get("/oauth/authorize", params=_authorize_query(client_id, lan)),
+        await client.post("/oauth/authorize", data=_authorize_form(client_id, lan, "deny")),
+    ):
+        assert resp.status_code == 400
+        detail = resp.json()["detail"]
+        assert "registered but no longer allowed" in detail and "loopback host only" in detail
+        assert "Re-register" in detail and "https" in detail
+        assert "location" not in resp.headers
+
+
+async def test_an_unregistered_uri_still_reads_not_registered(client, db_session):
+    client_id = await _register(db_session, [GOOD])
+    resp = await client.get("/oauth/authorize", params=_authorize_query(client_id, "https://other.example/cb"))
+    assert resp.status_code == 400 and resp.json()["detail"] == "redirect_uri not registered"

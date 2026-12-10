@@ -20,14 +20,15 @@ from harbor_clerk.db import get_session
 from harbor_clerk.models import OAuthClient, OAuthCode, OAuthToken
 from harbor_clerk.models.user import User
 from harbor_clerk.oauth import (
-    CONSENT_CSRF_COOKIE,
     CONSENT_CSRF_MAX_AGE_SECONDS,
+    consent_csrf_cookie_name,
     consent_csrf_valid,
     create_authorization_code,
     get_client,
     issue_consent_csrf,
     issue_tokens,
     redirect_uri_problem,
+    redirect_uri_refusal,
     redirect_with,
     refresh_access_token,
     register_client,
@@ -180,7 +181,7 @@ def _consent_response(
         )
     )
     response.set_cookie(
-        key=CONSENT_CSRF_COOKIE,
+        key=consent_csrf_cookie_name(fields),
         value=nonce,
         max_age=CONSENT_CSRF_MAX_AGE_SECONDS,
         path="/oauth",
@@ -191,10 +192,12 @@ def _consent_response(
     return response
 
 
-def _consent_redirect(url: str) -> RedirectResponse:
-    """The redirect that ends a consent: the form's cookie is spent with it."""
+def _consent_redirect(request: Request, url: str, cookie_name: str) -> RedirectResponse:
+    """The redirect that ends a consent: this form's cookie is spent with it, and only this form's."""
     response = RedirectResponse(url=url, status_code=302)
-    response.delete_cookie(CONSENT_CSRF_COOKIE, path="/oauth")
+    response.delete_cookie(
+        cookie_name, path="/oauth", secure=_is_secure_request(request), httponly=True, samesite="strict"
+    )
     return response
 
 
@@ -308,7 +311,7 @@ async def oauth_authorize_get(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unknown client_id")
     target = registered_redirect_uri(client, redirect_uri)
     if target is None:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="redirect_uri not registered")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=redirect_uri_refusal(client, redirect_uri))
     if response_type != "code":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported response_type")
     if code_challenge_method != "S256":
@@ -355,12 +358,13 @@ async def oauth_authorize_post(
     # Every redirect below goes to the stored, checked URI, never to the request's string.
     target = registered_redirect_uri(client, redirect_uri)
     if target is None:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="redirect_uri not registered")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=redirect_uri_refusal(client, redirect_uri))
 
     # Both answers need the token the consent page issued to this browser for this request: without it a
     # page on another site could post a deny (a redirect from here) or try passwords. No redirect on refusal.
     fields = _consent_fields(client_id, target, state, scope, code_challenge, code_challenge_method)
-    if not consent_csrf_valid(request.cookies.get(CONSENT_CSRF_COOKIE), csrf_token, fields):
+    cookie_name = consent_csrf_cookie_name(fields)
+    if not consent_csrf_valid(request.cookies.get(cookie_name), csrf_token, fields):
         return HTMLResponse(
             "<!DOCTYPE html><title>Authorize — Harbor Clerk</title><p>This authorization form has expired or did "
             "not come from Harbor Clerk. Start again from the application that sent you here.</p>",
@@ -369,7 +373,9 @@ async def oauth_authorize_post(
 
     # Deny → redirect with error
     if action == "deny":
-        return _consent_redirect(redirect_with(target, {"error": "access_denied", "state": state}))
+        return _consent_redirect(
+            request, redirect_with(target, {"error": "access_denied", "state": state}), cookie_name
+        )
 
     def _again(error: str) -> HTMLResponse:
         return _consent_response(
@@ -405,7 +411,7 @@ async def oauth_authorize_post(
     )
     await session.commit()
 
-    return _consent_redirect(redirect_with(target, {"code": raw_code, "state": state}))
+    return _consent_redirect(request, redirect_with(target, {"code": raw_code, "state": state}), cookie_name)
 
 
 # ---------------------------------------------------------------------------

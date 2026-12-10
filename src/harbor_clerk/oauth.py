@@ -125,6 +125,21 @@ def registered_redirect_uri(client: OAuthClient, requested: str) -> str | None:
     return None
 
 
+def redirect_uri_refusal(client: OAuthClient, requested: str) -> str:
+    """The 400's detail when ``registered_redirect_uri`` finds nothing: not registered, or registered before
+    the rule and refused by it now. A client registered with ``http://<LAN host>/cb`` must learn why, not read
+    "not registered" for a URI it did register."""
+    for registered in client.redirect_uris or ():
+        if registered == requested:
+            problem = redirect_uri_problem(registered)
+            if problem is not None:
+                return (
+                    f"redirect_uri is registered but no longer allowed: {problem}. Re-register the client with an "
+                    "https redirect URI (plain http is allowed to a loopback host only)."
+                )
+    return "redirect_uri not registered"
+
+
 def redirect_with(uri: str, params: dict[str, str]) -> str:
     """``uri`` with ``params`` added to its query, keeping a query it already has (RFC 6749 §4.1.2).
 
@@ -148,7 +163,7 @@ def redirect_with(uri: str, params: dict[str, str]) -> str:
 # anyone and replayed from another site. The token is therefore bound to the browser too: rendering the page
 # sets a random nonce in a SameSite=Strict, HttpOnly cookie, and the form's token is an HMAC over that nonce,
 # the time and the authorize request it was issued for. A POST must carry both, within the lifetime.
-CONSENT_CSRF_COOKIE = "hc_oauth_csrf"
+CONSENT_CSRF_COOKIE = "hc_oauth_csrf"  # the prefix: each authorize request has its own cookie
 CONSENT_CSRF_MAX_AGE_SECONDS = 600
 _CONSENT_CSRF_DOMAIN = b"harbor-clerk oauth consent csrf v1\0"
 
@@ -157,6 +172,15 @@ def _consent_mac(nonce: str, issued_at: int, request_fields: tuple[str, ...]) ->
     key = hashlib.sha256(_CONSENT_CSRF_DOMAIN + get_settings().secret_key.encode()).digest()
     message = "\0".join((nonce, str(issued_at), *request_fields)).encode()
     return hmac.new(key, message, hashlib.sha256).hexdigest()
+
+
+def consent_csrf_cookie_name(request_fields: tuple[str, ...]) -> str:
+    """The cookie for one authorize request: the prefix and a short digest of the request it is bound to.
+
+    One fixed name let a second authorize tab overwrite the first tab's nonce, so the first form was refused.
+    """
+    digest = hashlib.sha256("\0".join(request_fields).encode()).hexdigest()[:16]
+    return f"{CONSENT_CSRF_COOKIE}_{digest}"
 
 
 def issue_consent_csrf(request_fields: tuple[str, ...], *, now: float | None = None) -> tuple[str, str]:

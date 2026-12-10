@@ -369,9 +369,11 @@ column, derived from each route's dependency tree.
   `.well-known` discovery documents. A redirect URI is registered only if it is
   `https`, `http` to a loopback host, or a native app's private-use scheme
   (`oauth.redirect_uri_problem`), and authorize redirects only to the stored
-  entry the request names exactly, checked again. The consent form's approve
-  and deny both need its CSRF token: an HMAC over a nonce in a SameSite=Strict
-  cookie, the time and the authorize request, valid for ten minutes.
+  entry the request names exactly, checked again; a stored URI the rule now
+  refuses is answered with the reason. The consent form's approve and deny both
+  need its CSRF token: an HMAC over a nonce in a SameSite=Strict cookie named
+  for that authorize request (so concurrent flows do not collide), the time and
+  the request, valid for ten minutes.
 - **Secret storage** — sensitive values (mail-account app passwords, future
   OAuth tokens) are encrypted in Postgres with a per-deployment master key.
   `HARBOR_CLERK_MASTER_KEY` is a hard startup requirement for every service.

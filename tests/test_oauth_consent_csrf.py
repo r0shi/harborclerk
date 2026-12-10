@@ -205,3 +205,44 @@ async def test_a_deny_with_the_token_redirects(client, db_session):
     resp = await client.post("/oauth/authorize", data=_form(client_id, "deny", csrf_token=token))
     assert resp.status_code == 302
     assert resp.headers["location"] == f"{GOOD}?error=access_denied&state=st"
+
+
+async def test_two_interleaved_authorize_flows_both_complete(client, db_session, admin_user):
+    """A second authorize tab must not overwrite the first tab's cookie (review round 1): one cookie per request."""
+    client_id = await _client_id(db_session)
+    first = _query(client_id) | {"state": "first"}
+    second = _query(client_id) | {"state": "second"}
+
+    async def _open(query):
+        resp = await client.get("/oauth/authorize", params=query)
+        assert resp.status_code == 200
+        return html.unescape(re.search(r'name="csrf_token" value="([^"]+)"', resp.text).group(1))
+
+    token_first = await _open(first)
+    token_second = await _open(second)  # the second tab opens before the first is submitted
+    names = [c for c in client.cookies if c.startswith(CONSENT_CSRF_COOKIE)]
+    assert len(names) == 2, names
+
+    for query, token in ((first, token_first), (second, token_second)):
+        form = {k: v for k, v in query.items() if k != "response_type"}
+        form |= {"action": "authorize", "email": admin_user.email, "password": "TestPassword123", "csrf_token": token}
+        resp = await client.post("/oauth/authorize", data=form)
+        assert resp.status_code == 302, resp.text
+        assert parse_qs(urlsplit(resp.headers["location"]).query)["state"] == [query["state"]]
+    # Each redirect deleted only its own cookie: after both, none is left.
+    assert [c for c in client.cookies if c.startswith(CONSENT_CSRF_COOKIE)] == []
+
+
+async def test_finishing_one_flow_leaves_the_other_flows_cookie(client, db_session):
+    client_id = await _client_id(db_session)
+    first = _query(client_id) | {"state": "first"}
+    second = _query(client_id) | {"state": "second"}
+    resp = await client.get("/oauth/authorize", params=first)
+    token_first = html.unescape(re.search(r'name="csrf_token" value="([^"]+)"', resp.text).group(1))
+    await client.get("/oauth/authorize", params=second)
+    form = {k: v for k, v in first.items() if k != "response_type"} | {"action": "deny", "csrf_token": token_first}
+    resp = await client.post("/oauth/authorize", data=form)
+    assert resp.status_code == 302
+    deleted = [h for h in resp.headers.get_list("set-cookie") if CONSENT_CSRF_COOKIE in h]
+    assert len(deleted) == 1, deleted
+    assert len([c for c in client.cookies if c.startswith(CONSENT_CSRF_COOKIE)]) == 1
