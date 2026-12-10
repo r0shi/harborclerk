@@ -1,19 +1,13 @@
-"""Tests for API request log endpoints (require ASGI client fixture).
-
-Skipped on Python < 3.14 due to event loop mismatch between the test's
-session-scoped engine and the ASGI client's create_app engine in CI.
-"""
-
-import sys
-
-import pytest
+"""Tests for API request log endpoints (require ASGI client fixture)."""
 
 from tests.conftest import auth_header
 
-pytestmark = pytest.mark.skipif(sys.version_info < (3, 14), reason="event loop compat requires Python 3.14+")
+# No pytest.mark.anyio: pyproject sets asyncio_mode = "auto", so pytest-asyncio runs these on the same loop
+# as their fixtures (db_session, client). The anyio marker ran them on anyio's loop instead, and which loop a
+# pooled connection or the session's futures belonged to then depended on what ran before: "attached to a
+# different loop" in CI (tests/api/test_reprocess_failed.py has the history).
 
 
-@pytest.mark.anyio
 async def test_usage_summary_empty(client, admin_token):
     """Usage summary returns zeros when no requests logged."""
     resp = await client.post("/api/api-keys", json={"name": "test-usage"}, headers=auth_header(admin_token))
@@ -36,7 +30,6 @@ async def test_usage_summary_empty(client, admin_token):
     assert data["top_tools"]["30d"] == []
 
 
-@pytest.mark.anyio
 async def test_timeline_empty(client, admin_token):
     resp = await client.post("/api/api-keys", json={"name": "test-tl"}, headers=auth_header(admin_token))
     key_id = resp.json()["key_id"]
@@ -45,7 +38,6 @@ async def test_timeline_empty(client, admin_token):
     assert resp.json() == []
 
 
-@pytest.mark.anyio
 async def test_timeline_invalid_days(client, admin_token):
     resp = await client.post("/api/api-keys", json={"name": "test-tl2"}, headers=auth_header(admin_token))
     key_id = resp.json()["key_id"]
@@ -53,7 +45,6 @@ async def test_timeline_invalid_days(client, admin_token):
     assert resp.status_code == 422
 
 
-@pytest.mark.anyio
 async def test_request_log_and_purge(client, admin_token):
     """Test request log pagination and purge with empty state."""
     resp = await client.post("/api/api-keys", json={"name": "test-log-p"}, headers=auth_header(admin_token))
@@ -76,7 +67,6 @@ async def test_request_log_and_purge(client, admin_token):
     assert resp.json()["deleted"] == 0
 
 
-@pytest.mark.anyio
 async def test_request_log_pages_through_tied_timestamps_without_skipping(client, admin_token, db_session):
     """Requests logged in one transaction share created_at (now()), and the log was ordered by created_at
     alone, so its pages skipped and repeated entries. request_id is now the last sort key (#763 sweep)."""

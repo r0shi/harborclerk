@@ -13,6 +13,11 @@ from harbor_clerk.api.schemas.search import FindAllRequest, FindAllResponse
 from harbor_clerk.search_types import FindAllHit, FindAllResult
 from harbor_clerk.source_ref import SourceRef
 
+# No pytest.mark.anyio: pyproject sets asyncio_mode = "auto", so pytest-asyncio runs these on the same loop
+# as their fixtures (db_session, client). The anyio marker ran them on anyio's loop instead, and which loop a
+# pooled connection or the session's futures belonged to then depended on what ran before: "attached to a
+# different loop" in CI (tests/api/test_reprocess_failed.py has the history).
+
 
 def test_search_find_all_route_is_registered() -> None:
     assert any(
@@ -21,7 +26,6 @@ def test_search_find_all_route_is_registered() -> None:
     )
 
 
-@pytest.mark.anyio
 async def test_search_find_all_forwards_filters_and_returns_sources(monkeypatch) -> None:
     doc_id = uuid4()
     chunk_id = uuid4()
@@ -133,7 +137,6 @@ async def test_search_find_all_forwards_filters_and_returns_sources(monkeypatch)
     assert hit.top_chunk.text == "Force majeure clause excerpt."
 
 
-@pytest.mark.anyio
 async def test_search_find_all_clamps_max_results(monkeypatch) -> None:
     captured: dict[str, object] = {}
 
@@ -168,7 +171,6 @@ async def test_search_find_all_clamps_max_results(monkeypatch) -> None:
     assert captured["max_results"] == 25
 
 
-@pytest.mark.anyio
 async def test_search_find_all_returns_422_for_invalid_filter(monkeypatch) -> None:
     async def fake_find_all(*args, **kwargs):
         raise ValueError("metadata_filter keys must be exactly 'namespace.key'")
@@ -299,7 +301,6 @@ async def test_find_all_route_capped_key_gets_the_chunk_prefix(client, db_sessio
     assert row["source"]["chunk_id"]
 
 
-@pytest.mark.anyio
 async def test_search_find_all_source_chunk_id_without_source_context(monkeypatch) -> None:
     """A brief hit with no SourceRef context still names the snippet's chunk (the fallback source ref)."""
     snippet_chunk_id = str(uuid4())
