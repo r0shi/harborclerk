@@ -311,15 +311,15 @@ def check_spacy_model(load: Load) -> Check:
     return Check(f"spaCy model {SPACY_MODEL}", PASS, "loads")
 
 
-def fetch_json(url: str, *, insecure: bool = False, ca_cert: Path | None = None) -> dict | None:
+def fetch_json(url: str, *, ca_cert: Path | None = None) -> dict | None:
     """GET ``url`` as JSON, or None. TLS is verified the way the sweep verifies it (``tls_verify``, #665):
-    ``--ca-cert`` adds the instance's CA to the default trust, ``--insecure`` skips the check on loopback only."""
+    always verified, with ``--ca-cert`` added to the default trust."""
     import httpx
 
     from scripts.test_corpora.runner.client import tls_verify
 
     try:
-        r = httpx.get(url, timeout=5, verify=tls_verify(url, insecure=insecure, ca_cert=ca_cert))
+        r = httpx.get(url, timeout=5, verify=tls_verify(ca_cert=ca_cert))
         return r.json() if r.status_code == 200 else None
     except (httpx.HTTPError, ValueError, OSError):
         return None
@@ -397,7 +397,7 @@ def main(argv: list[str] | None = None) -> int:
         api_base=args.api_base or None,
         llama_server=args.llama_server,
         models_named=bool(named),
-        fetch=functools.partial(fetch_json, insecure=args.insecure, ca_cert=args.ca_cert),
+        fetch=functools.partial(fetch_json, ca_cert=args.ca_cert),
     )
     for c in checks:
         print(f"  {c.status.upper():8s} {c.name}: {c.detail}")

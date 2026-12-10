@@ -52,7 +52,7 @@ EXIT_OK, EXIT_USAGE, EXIT_CONNECTION, EXIT_CLI_DISABLED, EXIT_AUTH, EXIT_HTTP = 
 # ── CLI ─────────────────────────────────────────────────────────────────────
 
 
-def cli_env(api_base: str, raw_key: str, *, insecure: bool = False, ca_cert: Path | None = None) -> dict[str, str]:
+def cli_env(api_base: str, raw_key: str, *, ca_cert: Path | None = None) -> dict[str, str]:
     """The environment the harbor-clerk CLI reads (src/harbor_clerk/cli/config.py)."""
     # HARBOR_CLERK_*: stale values from the shell would override ours. HC_*: the
     # suite's own settings, including the admin password, have no business in
@@ -61,8 +61,6 @@ def cli_env(api_base: str, raw_key: str, *, insecure: bool = False, ca_cert: Pat
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HARBOR_CLERK_", "HC_")) and k != "VIRTUAL_ENV"}
     env["HARBOR_CLERK_URL"] = api_base
     env["HARBOR_CLERK_API_KEY"] = raw_key
-    if insecure:
-        env["HARBOR_CLERK_INSECURE_SKIP_VERIFY"] = "1"
     if ca_cert is not None:
         env["HARBOR_CLERK_CA_CERT"] = str(ca_cert)
     return env
@@ -102,14 +100,13 @@ def run_cli(
     api_base: str,
     raw_key: str,
     *args: str,
-    insecure: bool = False,
     ca_cert: Path | None = None,
     timeout_s: float = 120,
 ) -> CliResult:
     proc = subprocess.run(
         cli_command(*args),
         cwd=REPO,
-        env=cli_env(api_base, raw_key, insecure=insecure, ca_cert=ca_cert),
+        env=cli_env(api_base, raw_key, ca_cert=ca_cert),
         capture_output=True,
         text=True,
         timeout=timeout_s,

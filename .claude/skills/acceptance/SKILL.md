@@ -41,9 +41,9 @@ run from the repository root.
    model when none is; it then stays active and becomes the app's persisted
    default (activation writes `llm_model_id` to config.json).
 5. TLS: the run below targets plain HTTP. Against an HTTPS instance, set
-   `HC_CA_CERT` to its CA certificate (for Caddy, its local root CA).
-   `HC_INSECURE=1` skips verification and is refused unless `HC_API_BASE` is
-   a loopback host; the two are exclusive (#665).
+   `HC_CA_CERT` to its CA certificate (for Caddy, its local root CA). It is
+   added to the default trust. Nothing skips verification: `HC_INSECURE` was
+   removed, and a run that still sets it fails at the start (#665).
 
 ## Run
 

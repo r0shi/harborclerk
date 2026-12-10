@@ -30,7 +30,7 @@ def run(args) -> int:
         "limit": args.limit,
     }
 
-    cfg = resolve_config(url=args.url, api_key=args.api_key, insecure=args.insecure, ca_cert=args.ca_cert)
+    cfg = resolve_config(url=args.url, api_key=args.api_key, ca_cert=args.ca_cert)
     mode = resolve_mode(force_json=bool(args.json), fmt=args.format, isatty=sys.stdout.isatty())
     with McpHttpClient(cfg) as client:
         payload = client.call_tool("kb_list_recent", arguments)

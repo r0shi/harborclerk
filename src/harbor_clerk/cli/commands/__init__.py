@@ -10,7 +10,7 @@ def _common_parser() -> argparse.ArgumentParser:
     """Return a parent parser carrying the shared global flags.
 
     Each subcommand's add_parser() passes ``parents=[_common_parser()]`` so
-    that ``--url``, ``--api-key``, ``--insecure``, ``--ca-cert``, ``--json``, and ``--format``
+    that ``--url``, ``--api-key``, ``--ca-cert``, ``--json``, and ``--format``
     are recognised on the command line.  These flags MUST appear AFTER the
     subcommand name (e.g. ``harbor-clerk search --json "foo"``).  Placing them
     before the subcommand will produce a clear argparse error rather than
@@ -19,11 +19,6 @@ def _common_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(add_help=False)
     p.add_argument("--url", help="Override $HARBOR_CLERK_URL")
     p.add_argument("--api-key", help="Override $HARBOR_CLERK_API_KEY")
-    p.add_argument(
-        "--insecure",
-        action="store_true",
-        help="Skip TLS verification (or $HARBOR_CLERK_INSECURE_SKIP_VERIFY); loopback hosts only",
-    )
     p.add_argument(
         "--ca-cert",
         metavar="PATH",

@@ -1,15 +1,17 @@
-"""The CLI skips TLS verification for a loopback host only; --ca-cert verifies against a given CA (#665)."""
+"""The CLI always verifies TLS (#665): --ca-cert adds a CA to the default trust, and a loopback URL with no CA
+uses the macOS gateway's root CA when it exists, so CLI shims installed before #665 keep working."""
 
 import ssl
+from pathlib import Path
 
 import certifi
+import httpx
 import pytest
 
 from harbor_clerk.cli import main as cli_main
 from harbor_clerk.cli.client import McpHttpClient
 from harbor_clerk.cli.config import CliConfig, resolve_config
-from harbor_clerk.cli.errors import EXIT_USAGE
-from harbor_clerk.cli.tls import InsecureTLSRefused, is_loopback_url, tls_verify
+from harbor_clerk.cli.tls import is_loopback_url, native_gateway_root_ca, tls_verify
 
 LOOPBACK = [
     "https://localhost",
@@ -29,62 +31,51 @@ NOT_LOOPBACK = [
 
 
 @pytest.fixture(autouse=True)
-def _clean_env(monkeypatch):
+def _clean_env(monkeypatch, tmp_path):
     for name in ("HARBOR_CLERK_URL", "HARBOR_CLERK_INSECURE_SKIP_VERIFY", "HARBOR_CLERK_CA_CERT"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HARBOR_CLERK_API_KEY", "hc_test")
+    # A home of the test's own: the native gateway's root CA is looked up under it.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
 
 
 @pytest.mark.parametrize("url", LOOPBACK)
 def test_loopback(url):
     assert is_loopback_url(url)
-    assert tls_verify(url, insecure=True) is False
 
 
 @pytest.mark.parametrize("url", NOT_LOOPBACK)
-def test_not_loopback_is_refused(url):
+def test_not_loopback(url):
     assert not is_loopback_url(url)
-    with pytest.raises(InsecureTLSRefused, match="loopback host only"):
-        tls_verify(url, insecure=True)
 
 
-@pytest.mark.parametrize("url", NOT_LOOPBACK)
-def test_config_refuses_the_insecure_flag_off_loopback(url):
-    with pytest.raises(InsecureTLSRefused, match="HARBOR_CLERK_CA_CERT"):
-        resolve_config(url=url, api_key=None, insecure=True)
+def test_there_is_no_insecure_flag(capsys):
+    with pytest.raises(SystemExit):
+        cli_main.main(["search", "anything", "--url", "https://hc.example.com", "--insecure"])
+    assert "unrecognized arguments: --insecure" in capsys.readouterr().err
 
 
-def test_config_refuses_the_insecure_env_off_loopback(monkeypatch):
-    monkeypatch.setenv("HARBOR_CLERK_URL", "https://hc.example.com")
-    monkeypatch.setenv("HARBOR_CLERK_INSECURE_SKIP_VERIFY", "1")
-    with pytest.raises(InsecureTLSRefused):
-        resolve_config(url=None, api_key=None, insecure=False)
-
-
-def test_the_client_refuses_too():
-    """A CliConfig built by hand gets the same answer: the client resolves TLS through the same helper."""
-    with pytest.raises(InsecureTLSRefused):
-        McpHttpClient(CliConfig(url="https://hc.example.com", api_key="hc_test", insecure=True))
-
-
-def test_non_loopback_without_insecure_is_verified_as_before():
-    cfg = resolve_config(url="https://hc.example.com", api_key=None, insecure=False)
-    assert tls_verify(cfg.url, insecure=cfg.insecure, ca_cert=cfg.ca_cert) is True
+def test_without_a_ca_the_default_trust_verifies():
+    assert tls_verify() is True
+    cfg = resolve_config(url="https://hc.example.com", api_key=None)
+    assert cfg.ca_cert is None
 
 
 def test_ca_cert_from_flag_and_env(monkeypatch):
-    cfg = resolve_config(url="https://hc.example.com", api_key=None, insecure=False, ca_cert=certifi.where())
+    cfg = resolve_config(url="https://hc.example.com", api_key=None, ca_cert=certifi.where())
     assert cfg.ca_cert == certifi.where()
     monkeypatch.setenv("HARBOR_CLERK_CA_CERT", certifi.where())
-    cfg = resolve_config(url="https://hc.example.com", api_key=None, insecure=False)
-    ctx = tls_verify(cfg.url, ca_cert=cfg.ca_cert)
+    cfg = resolve_config(url="https://hc.example.com", api_key=None)
+    ctx = tls_verify(ca_cert=cfg.ca_cert)
     assert isinstance(ctx, ssl.SSLContext) and ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname
 
 
-# ── the CA is additive; insecure on loopback wins over it (review round 1) ──
-#
-# The macOS shim sets HARBOR_CLERK_CA_CERT to the gateway's root CA for every hostname, so a CA must never
-# break a host the default trust already accepts, nor a loopback --insecure the user asks for.
+def test_a_ca_cert_that_does_not_load_is_a_usage_error(tmp_path):
+    with pytest.raises(ValueError, match="Cannot load the CA certificate"):
+        resolve_config(url="https://hc.example.com", api_key=None, ca_cert=str(tmp_path / "x.pem"))
+
+
+# ── the CA is additive (review round 1) ──
 
 
 @pytest.fixture
@@ -99,12 +90,11 @@ def two_cas(tmp_path, monkeypatch):
 
 
 def test_a_ca_adds_to_the_default_trust(two_cas, tmp_path):
-    """Scenarios B and C: a host with a publicly trusted certificate still verifies with the gateway CA set,
-    and the gateway itself verifies too."""
+    """A host with a publicly trusted certificate still verifies with the gateway CA set, and so does the gateway."""
     from tests.cli.tls_fixtures import handshake_ok, server_context
 
     public, gateway = two_cas
-    ctx = tls_verify("https://harbor.example.com", ca_cert=gateway.cert_path)
+    ctx = tls_verify(ca_cert=gateway.cert_path)
     assert isinstance(ctx, ssl.SSLContext) and ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname
     assert handshake_ok(ctx, server_context(public, tmp_path)), "a publicly trusted host must still verify"
     assert handshake_ok(ctx, server_context(gateway, tmp_path)), "the gateway's own certificate verifies"
@@ -115,83 +105,102 @@ def test_without_a_ca_the_gateway_is_not_trusted(two_cas, tmp_path):
     from tests.cli.tls_fixtures import handshake_ok, server_context
 
     _public, gateway = two_cas
-    import httpx
-
     assert not handshake_ok(httpx.create_ssl_context(), server_context(gateway, tmp_path))
 
 
-def test_scenario_b_a_shim_ca_with_a_public_host_resolves(monkeypatch, two_cas):
-    """A loopback shim's CA, then HARBOR_CLERK_URL pointed at a host with a public certificate: no refusal."""
+def test_a_shim_ca_with_a_public_host_resolves(monkeypatch, two_cas):
+    """The shim's CA, then HARBOR_CLERK_URL pointed at a host with a public certificate: no refusal."""
     _public, gateway = two_cas
     monkeypatch.setenv("HARBOR_CLERK_CA_CERT", str(gateway.cert_path))
     monkeypatch.setenv("HARBOR_CLERK_URL", "https://harbor.example.com")
-    cfg = resolve_config(url=None, api_key=None, insecure=False)
-    assert cfg.ca_cert == str(gateway.cert_path) and not cfg.insecure
+    cfg = resolve_config(url=None, api_key=None)
+    assert cfg.ca_cert == str(gateway.cert_path)
 
 
-def test_scenario_a_and_c_loopback_insecure_wins_over_a_ca_with_a_note(monkeypatch, capsys, two_cas):
-    """The shim's CA plus a user's insecure for https://localhost:8443: it runs, unverified, and says so."""
-    _public, gateway = two_cas
-    monkeypatch.setenv("HARBOR_CLERK_CA_CERT", str(gateway.cert_path))
+# ── back-compat: an old shim on a Mac sets insecure and no CA ──
+
+
+def _install_native_root(gateway) -> Path:
+    """Put the gateway's CA where the macOS app's Caddy keeps it, under the test's HOME."""
+    root = native_gateway_root_ca()
+    root.parent.mkdir(parents=True, exist_ok=True)
+    root.write_bytes(gateway.cert_path.read_bytes())
+    return root
+
+
+def test_the_native_root_ca_path_follows_the_swift_side(tmp_path):
+    expected = (
+        tmp_path / "home/Library/Application Support/Harbor Clerk/caddy-data/caddy/pki/authorities/local/root.crt"
+    )
+    assert native_gateway_root_ca() == expected
+
+
+@pytest.mark.parametrize("url", ["https://localhost:8443", "https://127.0.0.1:8443", "https://[::1]:8443"])
+def test_an_old_shim_on_loopback_verifies_against_the_native_root(monkeypatch, capsys, two_cas, tmp_path, url):
+    """What an old shim exports (HARBOR_CLERK_URL on loopback, the retired insecure switch, no CA): the CLI uses
+    the gateway's root CA, additively, and says the switch is ignored."""
+    from tests.cli.tls_fixtures import handshake_ok, server_context
+
+    public, gateway = two_cas
+    root = _install_native_root(gateway)
+    monkeypatch.setenv("HARBOR_CLERK_URL", url)
     monkeypatch.setenv("HARBOR_CLERK_INSECURE_SKIP_VERIFY", "1")
-    cfg = resolve_config(url="https://localhost:8443", api_key=None, insecure=False)
-    assert tls_verify(cfg.url, insecure=cfg.insecure, ca_cert=cfg.ca_cert) is False
-    err = capsys.readouterr().err
-    assert err.count("\n") == 1 and "is ignored" in err and "HARBOR_CLERK_CA_CERT" in err
+    cfg = resolve_config(url=None, api_key=None)
+    assert cfg.ca_cert == str(root)
+    assert "no longer supported" in capsys.readouterr().err
+    ctx = tls_verify(ca_cert=cfg.ca_cert)
+    assert handshake_ok(ctx, server_context(gateway, tmp_path))
+    assert handshake_ok(ctx, server_context(public, tmp_path)), "still additive"
 
 
-def test_insecure_off_loopback_is_still_refused_with_a_ca_set(monkeypatch, two_cas):
+@pytest.mark.parametrize("url", NOT_LOOPBACK)
+def test_no_native_root_off_loopback(two_cas, url):
     _public, gateway = two_cas
-    monkeypatch.setenv("HARBOR_CLERK_CA_CERT", str(gateway.cert_path))
-    with pytest.raises(InsecureTLSRefused):
-        resolve_config(url="https://harbor.example.com", api_key=None, insecure=True)
+    _install_native_root(gateway)
+    assert resolve_config(url=url, api_key=None).ca_cert is None
 
 
-def test_no_note_without_both(capsys):
-    resolve_config(url="https://localhost:8443", api_key=None, insecure=True)
-    resolve_config(url="https://hc.example.com", api_key=None, insecure=False, ca_cert=certifi.where())
-    assert capsys.readouterr().err == ""
+def test_no_native_root_when_the_file_is_absent():
+    assert not native_gateway_root_ca().exists()
+    assert resolve_config(url="https://localhost:8443", api_key=None).ca_cert is None
 
 
-def test_a_ca_cert_that_does_not_load_is_a_usage_error(tmp_path):
-    with pytest.raises(ValueError, match="Cannot load the CA certificate"):
-        resolve_config(url="https://hc.example.com", api_key=None, insecure=False, ca_cert=str(tmp_path / "x.pem"))
+def test_an_explicit_ca_wins_over_the_native_root(two_cas):
+    _public, gateway = two_cas
+    _install_native_root(gateway)
+    assert resolve_config(url="https://localhost:8443", api_key=None, ca_cert=certifi.where()).ca_cert == (
+        certifi.where()
+    )
 
 
-def test_the_command_line_exits_with_a_usage_error_before_any_request(capsys):
-    code = cli_main.main(["search", "anything", "--url", "https://hc.example.com", "--insecure"])
-    assert code == EXIT_USAGE
-    err = capsys.readouterr().err
-    assert "loopback host only" in err and "--ca-cert" in err
+# ── what the operator is told when a certificate fails ──
 
 
 def test_a_rejected_certificate_tells_the_operator_what_to_set():
-    """A verification failure names HARBOR_CLERK_CA_CERT, not just the OpenSSL error (#665)."""
-    import httpx
-
+    """A verification failure names --ca-cert and HARBOR_CLERK_CA_CERT, not just the OpenSSL error (#665)."""
     from harbor_clerk.cli.client import CERTIFICATE_HINT, McpClientError
 
     def _reject(request):
         cause = ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed")
         raise httpx.ConnectError("[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed") from cause
 
-    client = McpHttpClient(CliConfig(url="https://hc.example.com", api_key="hc_test", insecure=False))
+    client = McpHttpClient(CliConfig(url="https://hc.example.com", api_key="hc_test"))
     client._http = httpx.Client(base_url="https://hc.example.com", transport=httpx.MockTransport(_reject))
     with pytest.raises(McpClientError) as info:
         client.call_tool("kb_search", {"query": "x"})
     assert info.value.kind == "connection"
-    assert CERTIFICATE_HINT in info.value.message and "HARBOR_CLERK_CA_CERT" in info.value.message
+    assert CERTIFICATE_HINT in info.value.message
+    assert "--ca-cert" in info.value.message and "HARBOR_CLERK_CA_CERT" in info.value.message
+    assert "INSECURE" not in info.value.message
 
 
 def test_another_connection_error_gets_no_certificate_hint():
-    import httpx
-
     from harbor_clerk.cli.client import CERTIFICATE_HINT, McpClientError
 
     def _refuse(request):
         raise httpx.ConnectError("[Errno 61] Connection refused")
 
-    client = McpHttpClient(CliConfig(url="https://hc.example.com", api_key="hc_test", insecure=False))
+    client = McpHttpClient(CliConfig(url="https://hc.example.com", api_key="hc_test"))
     client._http = httpx.Client(base_url="https://hc.example.com", transport=httpx.MockTransport(_refuse))
     with pytest.raises(McpClientError) as info:
         client.call_tool("kb_search", {"query": "x"})

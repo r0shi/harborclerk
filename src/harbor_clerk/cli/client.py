@@ -28,14 +28,14 @@ class McpClientError(Exception):
         return self.message
 
 
-# What a certificate the CLI could not verify needs from the operator (#665): the CA, not skipping the check.
+# What a certificate the CLI could not verify needs from the operator (#665): the CA. There is no way to skip
+# the check.
 CERTIFICATE_HINT = (
-    "The server's TLS certificate could not be verified. Point HARBOR_CLERK_CA_CERT (or --ca-cert) at the CA "
+    "The server's TLS certificate could not be verified. Pass --ca-cert (or set HARBOR_CLERK_CA_CERT) with the CA "
     "that signed it, which the CLI adds to its default trust: for the Harbor Clerk Server gateway, "
-    "~/Library/Application Support/Harbor Clerk/caddy-data/caddy/pki/authorities/local/root.crt (the CLI shim "
-    "sets it; re-install it from Preferences if it is older); for Docker Compose, Caddy's root CA (see "
-    "docs/integrations.md). HARBOR_CLERK_URL must use the hostname the certificate names. Skipping "
-    "verification (HARBOR_CLERK_INSECURE_SKIP_VERIFY) is allowed for a loopback host only."
+    "~/Library/Application Support/Harbor Clerk/caddy-data/caddy/pki/authorities/local/root.crt (used "
+    "automatically for a localhost URL once it exists; the CLI shim sets it for any other); for Docker Compose, "
+    "Caddy's root CA (see docs/integrations.md). HARBOR_CLERK_URL must use the hostname the certificate names."
 )
 
 
@@ -59,8 +59,8 @@ class McpHttpClient:
         self._http = httpx.Client(
             base_url=config.url,
             timeout=httpx.Timeout(30.0, connect=10.0),
-            # Loopback-only when insecure; resolve_config refused anything else before we got here (#665).
-            verify=tls_verify(config.url, insecure=config.insecure, ca_cert=config.ca_cert),
+            # Always verified (#665): the default trust, plus the CA resolve_config settled on.
+            verify=tls_verify(ca_cert=config.ca_cert),
             # Follow redirects: the CLI posts to /mcp/, which current servers
             # answer directly, but a reverse proxy in front of one may still
             # redirect, and httpx's default (no follow) would surface that as a

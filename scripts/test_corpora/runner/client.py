@@ -12,19 +12,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import ipaddress
 import json
 import logging
-import os
 import ssl
-import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlsplit
 
 import httpx
 from tenacity import retry, stop_after_attempt, wait_exponential
@@ -345,24 +341,9 @@ class SyncMcpSession:
 
 # ── TLS (#665) ──
 #
-# Compose's Caddy serves a certificate signed by its own local root CA. The way to talk to it is to verify against
-# that root (--ca-cert). --insecure, which checks no certificate at all, is for a loopback host only: off loopback
-# it would let anyone on the path read the login and the corpus.
-
-
-class InsecureTLSRefused(ValueError):
-    """``--insecure`` was asked for a host that is not loopback."""
-
-
-def is_loopback_url(url: str) -> bool:
-    """Whether ``url``'s host is ``localhost`` or a loopback address (``127.0.0.0/8``, ``::1``)."""
-    host = (urlsplit(url).hostname or "").lower()
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
+# Every certificate is verified; there is no switch that skips the check. Compose's Caddy serves a certificate
+# signed by its own local root CA, so the way to reach it is to verify against that root (--ca-cert), which is
+# added to the default trust, never used instead of it.
 
 
 def trust_with_ca(ca_cert: str | Path) -> ssl.SSLContext:
@@ -373,58 +354,34 @@ def trust_with_ca(ca_cert: str | Path) -> ssl.SSLContext:
     return context
 
 
-def tls_verify(api_base: str, *, insecure: bool = False, ca_cert: str | Path | None = None) -> bool | ssl.SSLContext:
-    """The ``verify`` the client gives httpx for ``api_base``.
-
-    ``insecure``: no check, for a loopback host only (``InsecureTLSRefused`` otherwise); it wins over
-    ``ca_cert``, which is then ignored (``check_tls_arguments`` says so). ``ca_cert``: the default trust plus
-    that CA (Caddy's local root). Neither: the default trust.
-    """
-    if insecure:
-        if not is_loopback_url(api_base):
-            raise InsecureTLSRefused(
-                f"--insecure is refused for {urlsplit(api_base).hostname or api_base!r}: it is allowed for a "
-                "loopback host only (localhost, 127.0.0.1, ::1). Pass --ca-cert with the server's CA instead (#665)."
-            )
-        return False
+def tls_verify(*, ca_cert: str | Path | None = None) -> bool | ssl.SSLContext:
+    """The ``verify`` a client gives httpx: the default trust, plus ``ca_cert`` (Caddy's local root) when given.
+    Never unverified."""
     if ca_cert:
         return trust_with_ca(ca_cert)
     return True
 
 
 def add_tls_arguments(parser: argparse.ArgumentParser) -> None:
-    """``--ca-cert`` and ``--insecure`` for the command lines that talk to Harbor Clerk (sweep, retrieval-eval,
-    rerun_pr_j; answer-eval through the sweep's parser). What they resolve to reaches both the REST client and
-    the MCP sessions (``SyncMcpSession(verify=...)``)."""
+    """``--ca-cert`` for the command lines that talk to Harbor Clerk (sweep, retrieval-eval, rerun_pr_j, preflight;
+    answer-eval through the sweep's parser). It reaches both the REST client and the MCP sessions
+    (``SyncMcpSession(verify=...)``)."""
     parser.add_argument(
         "--ca-cert",
         type=Path,
         default=None,
         metavar="PATH",
-        help="verify the server against this CA certificate (PEM), e.g. Caddy's local root CA; the recommended "
-        "way to reach a self-signed instance",
-    )
-    parser.add_argument(
-        "--insecure",
-        action="store_true",
-        help="skip TLS certificate verification; refused unless --api-base is a loopback host",
+        help="verify the server against this CA certificate (PEM) as well as the default trust, e.g. Caddy's local "
+        "root CA: the way to reach a self-signed instance",
     )
 
 
 def check_tls_arguments(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
-    """Refuse a bad TLS combination at the command line, before anything runs or spends."""
-    # HC_MCP_URL, when set, is a second host the run talks to: --insecure must be loopback-only there too.
-    hosts = [args.api_base, *([os.environ["HC_MCP_URL"]] if os.environ.get("HC_MCP_URL") else [])]
+    """Refuse a CA file that will not load at the command line, before anything runs or spends."""
     try:
-        for host in hosts:
-            tls_verify(host, insecure=args.insecure, ca_cert=args.ca_cert)
-    except (OSError, ValueError) as exc:  # ValueError covers InsecureTLSRefused; OSError a CA file that will not load
-        parser.error(str(exc))
-    if args.insecure and args.ca_cert:
-        print(
-            f"note: --insecure is set, so TLS is not verified and --ca-cert ({args.ca_cert}) is ignored",
-            file=sys.stderr,
-        )
+        tls_verify(ca_cert=args.ca_cert)
+    except OSError as exc:
+        parser.error(f"--ca-cert {args.ca_cert}: {exc}")
 
 
 class HarborClerkClient:
@@ -434,16 +391,14 @@ class HarborClerkClient:
         api_key: str | None = None,
         transport: httpx.BaseTransport | None = None,
         *,
-        insecure: bool = False,
         ca_cert: str | Path | None = None,
         timeout_seconds: float = 30.0,
     ):
         headers: dict[str, str] = {}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-        # What this client checks base_url's certificate with. An MCP session resolves its own for its URL
-        # (HC_MCP_URL may name another host), with the same tls_verify.
-        self.verify = tls_verify(base_url, insecure=insecure, ca_cert=ca_cert)
+        # What this client checks the certificate with; an MCP session gets the same from tls_verify.
+        self.verify = tls_verify(ca_cert=ca_cert)
         self._client = httpx.Client(
             base_url=base_url,
             headers=headers,

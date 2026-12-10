@@ -184,9 +184,9 @@ def _recording_get(monkeypatch):
     return seen
 
 
-def test_a_certificate_is_checked_unless_insecure_is_asked_for_on_loopback(monkeypatch):
-    """The same rule as the sweep (#665, review round 2): verified by default, even on loopback; --insecure
-    skips the check on loopback only; --ca-cert adds the instance's CA to the default trust."""
+def test_a_certificate_is_always_checked(monkeypatch):
+    """The same rule as the sweep (#665): verified, even on loopback; --ca-cert adds the instance's CA to the
+    default trust. Nothing skips the check."""
     import ssl
 
     import certifi
@@ -196,28 +196,21 @@ def test_a_certificate_is_checked_unless_insecure_is_asked_for_on_loopback(monke
         assert pf.fetch_json(url) is None
     assert seen == {"https://localhost/api/system/health": True, "https://clerk.example.com/api": True}
 
-    seen.clear()
-    assert pf.fetch_json("https://localhost/api/system/health", insecure=True) is None
-    assert seen["https://localhost/api/system/health"] is False
-    assert pf.fetch_json("https://clerk.example.com/api", insecure=True) is None  # refused: not fetched at all
-    assert "https://clerk.example.com/api" not in seen
-
     assert pf.fetch_json("https://clerk.example.com/api", ca_cert=certifi.where()) is None
     assert isinstance(seen["https://clerk.example.com/api"], ssl.SSLContext)
 
 
-def test_preflight_takes_the_sweeps_tls_flags(monkeypatch, capsys):
+def test_preflight_takes_the_sweeps_ca_flag(monkeypatch, capsys):
     import certifi
 
     seen_kw = {}
     monkeypatch.setattr(pf, "preflight", lambda **kw: seen_kw.update(kw) or [])
     pf.main(["--api-base", "https://localhost", "--ca-cert", certifi.where()])
-    fetch = seen_kw["fetch"]
-    assert fetch.keywords == {"insecure": False, "ca_cert": __import__("pathlib").Path(certifi.where())}
+    assert seen_kw["fetch"].keywords == {"ca_cert": __import__("pathlib").Path(certifi.where())}
 
     with pytest.raises(SystemExit) as info:
-        pf.main(["--api-base", "https://clerk.example.com", "--insecure"])
-    assert info.value.code == 2 and "loopback host only" in capsys.readouterr().err
+        pf.main(["--api-base", "https://localhost", "--insecure"])
+    assert info.value.code == 2 and "unrecognized arguments: --insecure" in capsys.readouterr().err
 
 
 def test_the_instance_must_be_healthy_when_one_is_named(tmp_path):

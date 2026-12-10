@@ -11,7 +11,6 @@ from __future__ import annotations
 import os
 import secrets
 import ssl
-import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,7 +18,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from harbor_clerk.cli.tls import ignored_ca_note, tls_verify
+from harbor_clerk.cli.tls import tls_verify
 
 # Wipe mode is refused on any instance holding more documents than this, even
 # with the disposable flag: a mistyped URL must not empty the wrong machine.
@@ -33,7 +32,6 @@ class AcceptanceConfig:
     password: str
     folder_root: Path
     folder_root_in_instance: str | None
-    insecure: bool
     disposable: bool
     wipe: bool
     keep: bool
@@ -47,8 +45,8 @@ class AcceptanceConfig:
 
     @property
     def verify(self) -> bool | ssl.SSLContext:
-        """What every client the suite builds gives httpx as ``verify``."""
-        return tls_verify(self.api_base, insecure=self.insecure, ca_cert=self.ca_cert, **TLS_NAMES)
+        """What every client the suite builds gives httpx as ``verify``: always verified (#665)."""
+        return tls_verify(ca_cert=self.ca_cert)
 
     @property
     def folder_name(self) -> str:
@@ -74,19 +72,14 @@ def _flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes")
 
 
-# How the suite spells its two TLS switches, for the refusal message.
-TLS_NAMES = {"insecure_name": "HC_INSECURE", "ca_cert_name": "HC_CA_CERT"}
-
-
 def _ca_cert_from_env() -> Path | None:
     value = os.environ.get("HC_CA_CERT", "").strip()
     return Path(value).expanduser() if value else None
 
 
-def tls_verify_from_env(api_base: str) -> bool | ssl.SSLContext:
-    """``verify`` for ``api_base`` from HC_INSECURE / HC_CA_CERT, for the tools outside a pytest session
-    (``report.py``). HC_INSECURE is refused unless ``api_base`` is loopback, and the two are exclusive (#665)."""
-    return tls_verify(api_base, insecure=_flag("HC_INSECURE"), ca_cert=_ca_cert_from_env(), **TLS_NAMES)
+def tls_verify_from_env() -> bool | ssl.SSLContext:
+    """``verify`` from HC_CA_CERT, for the tools outside a pytest session (``report.py``): always verified."""
+    return tls_verify(ca_cert=_ca_cert_from_env())
 
 
 def load_config() -> AcceptanceConfig:
@@ -131,15 +124,14 @@ def load_config() -> AcceptanceConfig:
             f"HC_ACCEPTANCE_CONFIG_JSON only makes sense for a loopback instance; {api_base} cannot read this file"
         )
 
-    insecure = _flag("HC_INSECURE")
+    if os.environ.get("HC_INSECURE", "").strip():
+        # Retired (#665): the suite verifies every certificate. Failing here beats a TLS error mid-run.
+        pytest.fail("HC_INSECURE is no longer supported: TLS is always verified. Set HC_CA_CERT to the instance's CA")
     ca_cert = _ca_cert_from_env()
     try:
-        tls_verify(api_base, insecure=insecure, ca_cert=ca_cert, **TLS_NAMES)
-    except (OSError, ValueError) as exc:  # ValueError covers the loopback refusal; OSError a CA that will not load
+        tls_verify(ca_cert=ca_cert)
+    except OSError as exc:  # a CA that will not load
         pytest.fail(f"TLS settings refused: {exc}")
-    note = ignored_ca_note(insecure, ca_cert, **TLS_NAMES)
-    if note:
-        print(note, file=sys.stderr)
 
     return AcceptanceConfig(
         api_base=api_base,
@@ -147,7 +139,6 @@ def load_config() -> AcceptanceConfig:
         password=password,
         folder_root=folder_root,
         folder_root_in_instance=root_in_instance,
-        insecure=insecure,
         disposable=disposable,
         wipe=wipe,
         keep=_flag("HC_ACCEPTANCE_KEEP"),

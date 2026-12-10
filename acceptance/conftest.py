@@ -343,7 +343,6 @@ class CliAccess:
             "probe",
             "-k",
             "1",
-            insecure=self._cfg.insecure,
             ca_cert=self._cfg.ca_cert,
         ).code
 

@@ -80,12 +80,12 @@ def test_f4_cli_disabled_exits_3_and_is_audited(cfg, admin: HarborClerk, tier_ke
     if cli_access.enabled:
         try:
             with cli_access.toggled(False):
-                result = run_cli(cfg.api_base, key["raw_key"], *search, insecure=cfg.insecure, ca_cert=cfg.ca_cert)
+                result = run_cli(cfg.api_base, key["raw_key"], *search, ca_cert=cfg.ca_cert)
         finally:
-            after = run_cli(cfg.api_base, key["raw_key"], *search, insecure=cfg.insecure, ca_cert=cfg.ca_cert)
+            after = run_cli(cfg.api_base, key["raw_key"], *search, ca_cert=cfg.ca_cert)
         assert after.code == EXIT_OK, f"CLI access was not restored: exit {after.code} {after.stderr[:200]}"
     else:
-        result = run_cli(cfg.api_base, key["raw_key"], *search, insecure=cfg.insecure, ca_cert=cfg.ca_cert)
+        result = run_cli(cfg.api_base, key["raw_key"], *search, ca_cert=cfg.ca_cert)
     assert result.code == EXIT_CLI_DISABLED, (result.code, result.stderr[:300])
     assert result.error["error_kind"] == "cli_disabled", result.stderr
     denied = [r for r in _rows(admin, key["key_id"]) if r["status_detail"] == "cli_access_disabled"]
@@ -98,7 +98,7 @@ def test_f5_cli_search_matches_kb_search(cfg, tier_keys: dict, corpus: Corpus, m
     query = "Harbourside Lane"
     with cli_access.ensured():
         via_mcp = tool_json(mcp.bearer(raw).call_tool("kb_search", {"query": query, "k": 20}))
-        via_cli = run_cli(cfg.api_base, raw, "search", query, "-k", "20", insecure=cfg.insecure, ca_cert=cfg.ca_cert)
+        via_cli = run_cli(cfg.api_base, raw, "search", query, "-k", "20", ca_cert=cfg.ca_cert)
     assert via_cli.code == EXIT_OK, via_cli.stderr[:300]
     mcp_hits = {h["chunk_id"]: h["citation"] for h in via_mcp["hits"]}
     cli_hits = {h["chunk_id"]: h["citation"] for h in via_cli.json["hits"]}
@@ -125,7 +125,6 @@ def test_f6_cli_find_all_and_expand_context_match_mcp(
             q["phrase"],
             "--presentation",
             "full",
-            insecure=cfg.insecure,
             ca_cert=cfg.ca_cert,
         )
         assert via_cli.code == EXIT_OK, via_cli.stderr[:300]
@@ -135,9 +134,7 @@ def test_f6_cli_find_all_and_expand_context_match_mcp(
         first = via_mcp["results"][0]
         chunk_id = first["top_chunk"]["chunk_id"]
         mcp_ctx = tool_json(session.call_tool("kb_expand_context", {"chunk_id": chunk_id, "n": 1}))
-        cli_ctx = run_cli(
-            cfg.api_base, raw, "expand-context", chunk_id, "-n", "1", insecure=cfg.insecure, ca_cert=cfg.ca_cert
-        )
+        cli_ctx = run_cli(cfg.api_base, raw, "expand-context", chunk_id, "-n", "1", ca_cert=cfg.ca_cert)
     assert cli_ctx.code == EXIT_OK, cli_ctx.stderr[:300]
     cli_ids = [c["chunk_id"] for c in cli_ctx.json["chunks"]]
     assert cli_ids == [c["chunk_id"] for c in mcp_ctx["chunks"]], "expand-context windows differ between CLI and MCP"
@@ -147,7 +144,7 @@ def test_f6_cli_find_all_and_expand_context_match_mcp(
 
 
 def test_f7_cli_exit_codes_for_auth_and_connection_failures(cfg) -> None:
-    bad_key = run_cli(cfg.api_base, "hc_" + "0" * 48, "search", "anything", insecure=cfg.insecure, ca_cert=cfg.ca_cert)
+    bad_key = run_cli(cfg.api_base, "hc_" + "0" * 48, "search", "anything", ca_cert=cfg.ca_cert)
     assert bad_key.code == EXIT_AUTH and bad_key.error["error_kind"] == "auth", (bad_key.code, bad_key.stderr[:200])
     unreachable = run_cli("http://127.0.0.1:9", "hc_" + "0" * 48, "search", "anything", timeout_s=60)
     assert unreachable.code == EXIT_CONNECTION and unreachable.error["error_kind"] == "connection", unreachable.stderr[
@@ -301,12 +298,7 @@ def test_g6_audit_distinguishes_mcp_and_cli_calls(
     types = {(r["request_type"], r["endpoint"], r["status"]) for r in _rows(admin, key["key_id"])}
     assert ("mcp_tool", "kb_search", "ok") in types, types
     with cli_access.ensured():
-        assert (
-            run_cli(
-                cfg.api_base, key["raw_key"], "search", "lease", "-k", "1", insecure=cfg.insecure, ca_cert=cfg.ca_cert
-            ).code
-            == EXIT_OK
-        )
+        assert run_cli(cfg.api_base, key["raw_key"], "search", "lease", "-k", "1", ca_cert=cfg.ca_cert).code == EXIT_OK
     types = {(r["request_type"], r["endpoint"], r["status"]) for r in _rows(admin, key["key_id"])}
     assert ("cli_tool", "kb_search", "ok") in types, types
 

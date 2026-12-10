@@ -81,8 +81,8 @@ final class CliShimInstaller {
         let embeddedDefaultURL = extractEmbeddedDefaultURL(from: contents)
 
         // A shim whose script differs from what install() writes today is outdated too: one written before
-        // #665 injects HARBOR_CLERK_INSECURE_SKIP_VERIFY=1, which the CLI refuses for a host that is not
-        // loopback (a LAN or Tailscale gateway hostname, or a HARBOR_CLERK_URL the user points elsewhere).
+        // #665 exports HARBOR_CLERK_INSECURE_SKIP_VERIFY=1, which the CLI now ignores with a note, and sets no CA,
+        // so a LAN or Tailscale gateway hostname fails verification until the shim is re-installed.
         let expected = makeShimContent(
             bundleResources: currentBundle,
             defaultURL: currentDefaultURL,

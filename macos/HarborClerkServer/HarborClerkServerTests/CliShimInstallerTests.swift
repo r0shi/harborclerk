@@ -244,7 +244,7 @@ final class CliShimInstallerTests: XCTestCase {
             for ca in [rootCA, nil] as [String?] {
                 let content = CliShimInstaller.makeShimContent(bundleResources: "/x", defaultURL: url, gatewayRootCA: ca)
                 XCTAssertFalse(content.contains("HARBOR_CLERK_INSECURE_SKIP_VERIFY"),
-                               "\(url): the CLI refuses insecure off loopback, and the user may point the CLI anywhere")
+                               "\(url): the CLI always verifies; the old insecure switch is retired")
             }
         }
     }

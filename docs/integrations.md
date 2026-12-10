@@ -207,9 +207,11 @@ points `HARBOR_CLERK_CA_CERT` at that root
 once the gateway has created it, and the CLI trusts it in addition to its
 default trust, so the same shim also reaches a host with a public certificate.
 With a certificate you supply, the shim sets nothing and the default trust
-applies. A shim installed before this showed **Re-install** in Preferences; an
-old one injects `HARBOR_CLERK_INSECURE_SKIP_VERIFY=1`, which the CLI refuses for
-a host that is not loopback. MCP clients that enforce system trust may
+applies. A shim installed before this shows **Re-install** in Preferences. Until
+it is re-installed it keeps working on its `localhost` URL: the CLI uses that
+root CA by itself for a loopback URL when no CA is set, and ignores the
+`HARBOR_CLERK_INSECURE_SKIP_VERIFY=1` the old shim exports, with a note. MCP
+clients that enforce system trust may
 need a trusted certificate or a public HTTPS URL. Native Preferences also let
 operators set the gateway hostname, choose loopback / all interfaces / a
 detected Tailscale bind address, or point Caddy at certificate and private-key
@@ -252,15 +254,12 @@ export HARBOR_CLERK_API_KEY="YOUR_API_KEY"
 ```
 
 The certificate names the gateway's hostname, so `HARBOR_CLERK_URL` must use it.
-If you followed earlier instructions, remove `export HARBOR_CLERK_INSECURE_SKIP_VERIFY=1`
-from your shell profile: the shim now sets the CA, and the old export makes the
-CLI skip verification and print a note on every call.
-`HARBOR_CLERK_INSECURE_SKIP_VERIFY=1` (or `--insecure`) skips verification and is
-accepted only when `HARBOR_CLERK_URL` is a loopback host (`localhost`,
-`127.0.0.0/8`, `::1`); for any other host the CLI refuses it with a usage error,
-since the API key and every answer would cross an unverified connection. On
-loopback it wins over `HARBOR_CLERK_CA_CERT`, which the CLI then ignores with a
-one-line note.
+The CLI always verifies the certificate: there is no option that skips the check
+(#665). `--insecure` was removed, so a script that passes it now fails with
+"unrecognized arguments"; pass `--ca-cert` (or set `HARBOR_CLERK_CA_CERT`)
+instead. `HARBOR_CLERK_INSECURE_SKIP_VERIFY` is ignored, with a note on every
+call, so if you followed earlier instructions, remove
+`export HARBOR_CLERK_INSECURE_SKIP_VERIFY=1` from your shell profile.
 
 4. Smoke test:
 

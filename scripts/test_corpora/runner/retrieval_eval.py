@@ -372,7 +372,6 @@ def run(
     questions_per_corpus: int | None,
     ks: list[int],
     search_k: int,
-    insecure: bool,
     ca_cert: Path | None = None,
     regression_threshold: float = 0.05,
     search_fn: Callable[[HarborClerkClient, str, int], list[str]] | None = None,
@@ -405,7 +404,7 @@ def run(
         return 2
 
     # HC client + auth
-    hc = HarborClerkClient(api_base, insecure=insecure, ca_cert=ca_cert)
+    hc = HarborClerkClient(api_base, ca_cert=ca_cert)
     email = os.environ.get("HC_USERNAME")
     password = os.environ.get("HC_PASSWORD")
     if email and password:
@@ -544,7 +543,6 @@ def main_from_args(args: argparse.Namespace) -> int:
         questions_per_corpus=args.questions_per_corpus,
         ks=ks,
         search_k=args.search_k,
-        insecure=args.insecure,
         ca_cert=getattr(args, "ca_cert", None),
         regression_threshold=args.regression_threshold,
     )

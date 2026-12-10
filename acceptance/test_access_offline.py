@@ -37,11 +37,11 @@ def test_tier_contract_matches_the_source() -> None:
 def test_cli_env_maps_the_suite_settings_onto_the_cli_variables(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HARBOR_CLERK_API_KEY", "stale-from-the-shell")
     monkeypatch.setenv("HARBOR_CLERK_URL", "https://stale")
-    env = access.cli_env("http://localhost:8100", "hc_new", insecure=True)
+    monkeypatch.setenv("HARBOR_CLERK_INSECURE_SKIP_VERIFY", "1")  # a stale export from an old setup
+    env = access.cli_env("http://localhost:8100", "hc_new")
     assert env["HARBOR_CLERK_URL"] == "http://localhost:8100"
     assert env["HARBOR_CLERK_API_KEY"] == "hc_new"
-    assert env["HARBOR_CLERK_INSECURE_SKIP_VERIFY"] == "1"
-    assert "HARBOR_CLERK_INSECURE_SKIP_VERIFY" not in access.cli_env("http://x", "hc_k")
+    assert "HARBOR_CLERK_INSECURE_SKIP_VERIFY" not in env
     assert "PATH" in env, "the CLI still needs the rest of the environment"
 
 
@@ -189,9 +189,7 @@ class _FakeCli:
         self.stuck_on = stuck_on
         self.calls = 0
 
-    def __call__(
-        self, api_base: str, raw_key: str, *args: str, insecure: bool = False, ca_cert: Path | None = None
-    ) -> _Result:
+    def __call__(self, api_base: str, raw_key: str, *args: str, ca_cert: Path | None = None) -> _Result:
         self.calls += 1
         if self.stuck_on is not None:
             return _Result(self.stuck_on)
@@ -208,7 +206,6 @@ def _cfg(tmp_path: Path, config_json: Path | None) -> AcceptanceConfig:
         password="x",
         folder_root=tmp_path,
         folder_root_in_instance=None,
-        insecure=False,
         disposable=False,
         wipe=False,
         keep=False,

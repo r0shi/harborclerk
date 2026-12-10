@@ -26,7 +26,6 @@ def _cfg(tmp_path: Path, **over: Any) -> AcceptanceConfig:
         password="x",
         folder_root=tmp_path,
         folder_root_in_instance=None,
-        insecure=False,
         disposable=False,
         wipe=False,
         keep=False,

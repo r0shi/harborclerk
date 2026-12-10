@@ -809,7 +809,6 @@ def test_answer_eval_refuses_before_it_logs_in_to_harbor_clerk(tmp_path, monkeyp
             api_base="http://localhost:1",
             refresh=False,
             rejudge=False,
-            insecure=False,
             groundtruth_path=Path(__file__),
         )
     assert not (tmp_path / "answer-eval").exists(), "and before it creates anything"
@@ -889,7 +888,6 @@ def test_answer_eval_judges_with_the_judge_the_ledger_names(tmp_path, monkeypatc
         api_base="http://localhost:1",
         refresh=False,
         rejudge=False,
-        insecure=False,
         judge_model="claude-sonnet-5",
     )
     assert built["model"] == "claude-sonnet-5"
@@ -962,7 +960,6 @@ def test_answer_eval_rejudges_another_judges_verdicts_instead_of_relabelling_the
             api_base="http://localhost:1",
             refresh=False,
             rejudge=False,
-            insecure=False,
             groundtruth_path=Path(__file__),
             capture_fn=lambda item: {"answer": "a", "cited_doc_titles": []},
             judge=judge,

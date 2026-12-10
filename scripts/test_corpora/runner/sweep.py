@@ -1613,7 +1613,7 @@ def main(argv: list[str] | None = None) -> int:
             log.info("cloud spend estimate for the pending units: USD %.2f of %.2f", estimate, meter.cap_usd)
 
         # Build clients
-        hc = HarborClerkClient(args.api_base, insecure=args.insecure, ca_cert=args.ca_cert)
+        hc = HarborClerkClient(args.api_base, ca_cert=args.ca_cert)
         if not args.dry_run:
             email = os.environ.get("HC_USERNAME")
             password = os.environ.get("HC_PASSWORD")
@@ -1933,7 +1933,7 @@ def main(argv: list[str] | None = None) -> int:
                                 url=mcp_url,
                                 bearer=hc.get_bearer_token,
                                 refresh_bearer=hc.refresh_bearer_token,
-                                verify=tls_verify(mcp_url, insecure=args.insecure, ca_cert=args.ca_cert),
+                                verify=tls_verify(ca_cert=args.ca_cert),
                             )
                         text, _lang = _question_text(questions_by_corpus[u.corpus], u.question_id)
                         placeholder = find_unfilled_placeholder(text)

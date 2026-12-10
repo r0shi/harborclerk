@@ -352,8 +352,8 @@ class McpSession:
         *,
         verify: bool | ssl.SSLContext = True,
     ):
-        """``verify``: what the suite's REST clients get (``AcceptanceConfig.verify``), so HC_CA_CERT and
-        HC_INSECURE govern the MCP connection too."""
+        """``verify``: what the suite's REST clients get (``AcceptanceConfig.verify``), so HC_CA_CERT governs
+        the MCP connection too."""
         self.url = url
         self._headers = headers or {}
         self._timeout = timeout

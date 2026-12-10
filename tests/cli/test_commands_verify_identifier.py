@@ -19,7 +19,7 @@ def _run(args, mock_response):
         instance.__enter__.return_value = instance
         instance.__exit__.return_value = False
         MockClient.return_value = instance
-        MockResolve.return_value = MagicMock(url="https://test", api_key="hc_t", insecure=False)
+        MockResolve.return_value = MagicMock(url="https://test", api_key="hc_t")
         rc = cli_main.main(args)
         return rc, instance
 

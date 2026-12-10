@@ -12,7 +12,7 @@ from harbor_clerk.cli.config import CliConfig
 
 @pytest.fixture
 def cfg():
-    return CliConfig(url="https://test.local", api_key="hc_test", insecure=False)
+    return CliConfig(url="https://test.local", api_key="hc_test")
 
 
 @respx.mock

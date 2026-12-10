@@ -35,7 +35,7 @@ def run(args) -> int:
     if args.include_context:
         arguments["include_context"] = True
 
-    cfg = resolve_config(url=args.url, api_key=args.api_key, insecure=args.insecure, ca_cert=args.ca_cert)
+    cfg = resolve_config(url=args.url, api_key=args.api_key, ca_cert=args.ca_cert)
     mode = resolve_mode(force_json=bool(args.json), fmt=args.format, isatty=sys.stdout.isatty())
     with McpHttpClient(cfg) as client:
         payload = client.call_tool("kb_read_passages", arguments)

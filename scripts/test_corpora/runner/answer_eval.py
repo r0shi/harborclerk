@@ -154,7 +154,6 @@ def run(
     api_base: str,
     refresh: bool,
     rejudge: bool,
-    insecure: bool,
     ca_cert: Path | None = None,
     groundtruth_path: Path | None = None,
     capture_fn: Callable[[GTItem], dict] | None = None,
@@ -193,7 +192,7 @@ def run(
     # Build the model/judge clients before creating any output directories, so
     # a missing credential fails fast without leaving empty dirs behind.
     if capture_fn is None:
-        capture_fn = _live_capture_fn(api_base=api_base, corpus=corpus, model=model, insecure=insecure, ca_cert=ca_cert)
+        capture_fn = _live_capture_fn(api_base=api_base, corpus=corpus, model=model, ca_cert=ca_cert)
     if judge is None:
         judge = AnswerJudge(model=judge_model)
 
@@ -268,7 +267,7 @@ def run(
 
 
 def _live_capture_fn(
-    *, api_base: str, corpus: str, model: str, insecure: bool, ca_cert: Path | None = None
+    *, api_base: str, corpus: str, model: str, ca_cert: Path | None = None
 ) -> Callable[[GTItem], dict]:
     """Build the production capture function: a model+MCP run per item.
 
@@ -296,7 +295,7 @@ def _live_capture_fn(
             mcp = SyncMcpSession(
                 url=mcp_url,
                 headers={"Authorization": f"Bearer {token}"},
-                verify=tls_verify(mcp_url, insecure=insecure, ca_cert=ca_cert),
+                verify=tls_verify(ca_cert=ca_cert),
             )
         else:
             user, password = os.environ.get("HC_USERNAME"), os.environ.get("HC_PASSWORD")
@@ -304,7 +303,7 @@ def _live_capture_fn(
                 raise RuntimeError(
                     "answer-eval cloud path needs HC_API_KEY (a corpus-scoped key) or HC_USERNAME + HC_PASSWORD in the environment"
                 )
-            hc = HarborClerkClient(api_base, insecure=insecure, ca_cert=ca_cert)
+            hc = HarborClerkClient(api_base, ca_cert=ca_cert)
             hc.login(user, password)
             if not hc.get_bearer_token():
                 raise RuntimeError("HC login did not yield a bearer token — check HC_USERNAME / HC_PASSWORD")
@@ -318,7 +317,7 @@ def _live_capture_fn(
                 url=mcp_url,
                 bearer=hc.get_bearer_token,
                 refresh_bearer=hc.refresh_bearer_token,
-                verify=tls_verify(mcp_url, insecure=insecure, ca_cert=ca_cert),
+                verify=tls_verify(ca_cert=ca_cert),
             )
         provider = make_provider(model, mcp_session=mcp, spend_kind="candidate_answer")
     else:
@@ -329,7 +328,7 @@ def _live_capture_fn(
                 "answer-eval local path needs HC_USERNAME + HC_PASSWORD in the environment "
                 "(local models need admin auth for model activation)"
             )
-        hc = HarborClerkClient(api_base, insecure=insecure, ca_cert=ca_cert)
+        hc = HarborClerkClient(api_base, ca_cert=ca_cert)
         hc.login(user, password)
         provider = make_provider(model, hc_client=hc)
 
@@ -346,7 +345,7 @@ def _live_capture_fn(
 
 def add_cli_args(p: argparse.ArgumentParser) -> None:
     """Register answer-eval-only flags. --label / --run-id / --workdir /
-    --api-base / --corpora / --models / --insecure / --ca-cert already exist on the sweep
+    --api-base / --corpora / --models / --ca-cert already exist on the sweep
     parser (the last set via retrieval_eval.add_cli_args)."""
     g = p.add_argument_group("answer-eval (only with --mode answer-eval)")
     g.add_argument("--refresh", action="store_true", help="re-run model+MCP captures even if present")
@@ -374,7 +373,6 @@ def main_from_args(args: argparse.Namespace) -> int:
         api_base=args.api_base,
         refresh=args.refresh,
         rejudge=args.rejudge,
-        insecure=args.insecure,
         ca_cert=getattr(args, "ca_cert", None),
         judge_model=getattr(args, "judge_model", JUDGE_MODEL),
     )
