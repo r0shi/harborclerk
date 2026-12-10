@@ -57,6 +57,7 @@ NOT_PLUMBED_WITH_REASON: dict[str, str] = {
     "HARBOR_CLERK_URL": "CLI client config, set by the operator's shell",
     "HARBOR_CLERK_API_KEY": "CLI client config, set by the operator's shell",
     "HARBOR_CLERK_INSECURE_SKIP_VERIFY": "CLI client config, set by the operator's shell",
+    "HARBOR_CLERK_CA_CERT": "CLI client config, set by the operator's shell",
     # Set by the macOS app via NATIVE_CONFIG_FILE-adjacent bundle paths rather
     # than the environment; Docker uses the image's own layout.
     "APPLE_SUMMARIZE_PATH": "resolved from the app bundle, not configured",
