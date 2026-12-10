@@ -16,7 +16,10 @@ for a real change in the model's arithmetic.
 Opt-in: ``uv run --extra test pytest -m requires_models``. Point
 ``EMBED_MODEL`` at a local copy of the weights (``macos/build/model/
 granite-embedding-311m-multilingual-r2`` after ``make``), or let it resolve the
-Hub id from the Hugging Face cache. Skipped when the weights cannot be loaded.
+Hub id from the Hugging Face cache. Skipped only when the weights are absent:
+``EMBED_MODEL`` unset (or naming no existing path) and the Hub id not cached.
+When ``EMBED_MODEL`` names a path that exists, any failure to load it fails the
+test: unloadable weights are exactly the breakage an upgrade can cause.
 
 Regenerate the fixture only when the model itself changes (which also needs a
 migration, see ``schema_metadata``), never to make an upgrade pass:
@@ -52,21 +55,38 @@ def _cosines(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return (a * b).sum(axis=1) / (np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1))
 
 
-@pytest.mark.requires_models
-def test_granite_embeddings_match_reference(monkeypatch):
+def _names_local_weights(model_name: str) -> bool:
+    """Whether ``model_name`` is a path that exists, i.e. weights the caller says are there."""
+    return Path(model_name).exists()
+
+
+def _embed_reference_texts(monkeypatch):
+    """POST ``TEXTS`` to the service's ``/embed`` with the real model loaded by its lifespan.
+
+    Skips only when the weights are absent: no existing local path was named and
+    the Hub id is not in the cache. A load error on an existing local path
+    (missing or corrupt weights, an incompatible library) propagates and fails.
+    """
     import embedder.app as app_module
     from fastapi.testclient import TestClient
 
-    reference = json.loads(FIXTURE.read_text())
-    assert reference["texts"] == TEXTS, "fixture texts drifted from TEXTS; regenerate deliberately"
-    monkeypatch.setattr(app_module, "MODEL_NAME", _model_name())
+    model_name = _model_name()
+    monkeypatch.setattr(app_module, "MODEL_NAME", model_name)
     monkeypatch.setattr(app_module, "NEEDS_PREFIX", False)
-
     try:
         with TestClient(app_module.app) as client:
-            r = client.post("/embed", json={"texts": TEXTS, "task": "passage"})
-    except OSError as exc:  # raised by the lifespan's load: weights neither local nor cached
-        pytest.skip(f"Granite-R2 weights not available: {exc}")
+            return client.post("/embed", json={"texts": TEXTS, "task": "passage"})
+    except OSError as exc:
+        if _names_local_weights(model_name):
+            raise
+        pytest.skip(f"Granite-R2 weights not available ({model_name}): {exc}")
+
+
+@pytest.mark.requires_models
+def test_granite_embeddings_match_reference(monkeypatch):
+    reference = json.loads(FIXTURE.read_text())
+    assert reference["texts"] == TEXTS, "fixture texts drifted from TEXTS; regenerate deliberately"
+    r = _embed_reference_texts(monkeypatch)
 
     assert r.status_code == 200, r.text
     body = r.json()
@@ -82,6 +102,34 @@ def test_granite_embeddings_match_reference(monkeypatch):
     assert cos.min() >= MIN_COSINE, (
         f"embeddings moved against {reference['generated_with']}: cosines {np.round(cos, 6).tolist()}"
     )
+
+
+# The skip rule itself, without weights: the lifespan's load is made to raise the
+# OSError sentence-transformers raises for a folder with no model file.
+_NO_WEIGHTS = OSError("Error no file named model.safetensors found in directory")
+
+
+def _failing_load(*_args, **_kwargs):
+    raise _NO_WEIGHTS
+
+
+def test_a_load_error_on_an_existing_local_path_fails(monkeypatch, tmp_path):
+    (tmp_path / "config.json").write_text("{}")
+    monkeypatch.setenv("EMBED_MODEL", str(tmp_path))
+    monkeypatch.setattr("embedder.app.SentenceTransformer", _failing_load)
+    with pytest.raises(OSError, match="model.safetensors"):
+        _embed_reference_texts(monkeypatch)
+
+
+@pytest.mark.parametrize("configured", [None, "missing-dir"])
+def test_absent_weights_skip(monkeypatch, tmp_path, configured):
+    if configured is None:
+        monkeypatch.delenv("EMBED_MODEL", raising=False)
+    else:
+        monkeypatch.setenv("EMBED_MODEL", str(tmp_path / configured))
+    monkeypatch.setattr("embedder.app.SentenceTransformer", _failing_load)
+    with pytest.raises(pytest.skip.Exception, match="weights not available"):
+        _embed_reference_texts(monkeypatch)
 
 
 def _write_fixture() -> None:
