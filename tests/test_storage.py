@@ -441,7 +441,7 @@ def test_fs_path_refuses_a_dot_or_empty_segment(fs_backend, key):
         fs_backend.put_object("b", key, io.BytesIO(b"x"), 1)
 
 
-@pytest.mark.parametrize("bucket", ["..", ".", "", "/etc", "b/..", "a//b", "a/"])
+@pytest.mark.parametrize("bucket", ["..", ".", "", "/", "//", "b/..", "a//b", "a/./b", "/../etc"])
 def test_fs_path_refuses_a_bucket_with_an_unsafe_segment(fs_backend, bucket):
     with pytest.raises(ValueError, match="bucket"):
         fs_backend.get_object(bucket, "hosts")
@@ -457,6 +457,30 @@ def test_a_nested_bucket_still_works_end_to_end(fs_backend, tmp_path):
     assert [o["key"] for o in fs_backend.list_objects("harbor/originals", recursive=True)] == ["docs/d1/a.pdf"]
     fs_backend.remove_object("harbor/originals", "docs/d1/a.pdf")
     assert fs_backend.object_exists("harbor/originals", "docs/d1/a.pdf") is False
+
+
+@pytest.mark.parametrize("bucket", ["harbor/originals/", "/harbor/originals", "/harbor/originals/"])
+def test_a_bucket_with_an_outer_slash_names_the_same_directory(fs_backend, tmp_path, bucket):
+    """MINIO_BUCKET=harbor/originals/ worked before #853: an outer slash is dropped, a leading one
+    stays under the storage base rather than naming an absolute directory."""
+    fs_backend.ensure_bucket(bucket)
+    fs_backend.put_object(bucket, "docs/d1/a.pdf", io.BytesIO(b"pdf"), 3)
+    assert (tmp_path / "harbor" / "originals" / "docs" / "d1" / "a.pdf").read_bytes() == b"pdf"
+    assert fs_backend.bucket_exists(bucket) is True
+    assert fs_backend.location(bucket) == str((tmp_path / "harbor" / "originals").resolve())
+    assert fs_backend.object_exists(bucket, "docs/d1/a.pdf") is True
+    assert fs_backend.get_object(bucket, "docs/d1/a.pdf").read() == b"pdf"
+    assert [o["key"] for o in fs_backend.list_objects(bucket, recursive=True)] == ["docs/d1/a.pdf"]
+    fs_backend.remove_object(bucket, "docs/d1/a.pdf")
+    assert fs_backend.object_exists(bucket, "docs/d1/a.pdf") is False
+    assert not (tmp_path / "harbor" / "originals" / "docs").exists(), "emptied parents are removed"
+    assert (tmp_path / "harbor" / "originals").is_dir(), "the bucket directory itself is kept"
+
+
+@pytest.mark.parametrize("call", ["ensure_bucket", "bucket_exists", "location", "list_objects", "remove_partials"])
+def test_a_bucket_level_call_refuses_an_unsafe_bucket(fs_backend, call):
+    with pytest.raises(ValueError, match="bucket"):
+        getattr(fs_backend, call)("/../escaped")
 
 
 @pytest.mark.parametrize("key", ["..", "a/../..", "a/..", "/abs"])
