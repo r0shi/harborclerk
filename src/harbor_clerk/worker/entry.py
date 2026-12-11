@@ -82,6 +82,16 @@ _alarm_live = False
 # Settings.worker_shutdown_grace_seconds.
 SHUTDOWN_GRACE_SECONDS = 8
 
+# The idle wait's self-pipe (#887). _wait_for_notify blocks in select(), and
+# PEP 475 retries a select interrupted by a signal whose handler returns, so a
+# SIGTERM that only set _shutdown was seen at the next poll timeout, up to 30 s
+# later and past both supervisors' 10 s kill. _handle_signal writes a byte here
+# and the read end is in the select set, so the retried select returns at once.
+# A signal that lands between the loop's _shutdown check and the select leaves
+# its byte in the pipe, so that select returns at once too. Opened by main().
+_wakeup_r: int | None = None
+_wakeup_w: int | None = None
+
 
 class _AfmUnavailableJobResult(NamedTuple):
     disposition: str
@@ -165,10 +175,42 @@ def _arm_shutdown_deadline() -> None:
     signal.alarm(SHUTDOWN_GRACE_SECONDS)
 
 
+def _open_wakeup_pipe() -> None:
+    """Open the idle wait's self-pipe, once per process; both ends non-blocking."""
+    global _wakeup_r, _wakeup_w
+    if _wakeup_r is not None:
+        return
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
+    os.set_blocking(write_fd, False)
+    _wakeup_r, _wakeup_w = read_fd, write_fd
+
+
+def _wake_idle_wait() -> None:
+    """Wake _wait_for_notify. Safe in a signal handler: never blocks, never raises."""
+    if _wakeup_w is None:
+        return
+    try:
+        os.write(_wakeup_w, b"\0")
+    except OSError:
+        pass  # a full pipe already holds a pending wake-up
+
+
+def _drain_wakeup_pipe() -> None:
+    if _wakeup_r is None:
+        return
+    try:
+        while os.read(_wakeup_r, 512):
+            pass
+    except OSError:
+        pass  # BlockingIOError: drained
+
+
 def _handle_signal(signum, frame):
     global _shutdown
     first = not _shutdown
     _shutdown = True
+    _wake_idle_wait()
     if first and _job_running and _alarm_live:
         logger.warning(
             "Shutdown requested; the running job is abandoned and requeued if it is not done in %ds",
@@ -187,8 +229,12 @@ def _get_listen_connection():
 
 
 def _wait_for_notify(conn, timeout=30):
-    """Block until a NOTIFY arrives or timeout expires."""
-    if select_mod.select([conn], [], [], timeout) != ([], [], []):
+    """Block until a NOTIFY arrives, a shutdown signal is handled, or timeout expires."""
+    wakeup = _wakeup_r
+    readable, _, _ = select_mod.select([conn] if wakeup is None else [conn, wakeup], [], [], timeout)
+    if wakeup is not None and wakeup in readable:
+        _drain_wakeup_pipe()
+    if conn in readable:
         conn.poll()
         while conn.notifies:
             conn.notifies.pop(0)
@@ -1017,7 +1063,8 @@ def main():
     # Refuse to start if the DB schema doesn't match this binary's embedding config.
     _check_sentinel()
 
-    # Set up graceful shutdown
+    # Set up graceful shutdown. The pipe exists before the handler can write to it.
+    _open_wakeup_pipe()
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
