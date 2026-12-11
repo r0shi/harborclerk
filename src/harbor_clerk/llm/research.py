@@ -341,10 +341,14 @@ async def _llm_complete(
     return ""
 
 
-class _ResponseCut(httpx.TransportError):
-    """A transport error after the model server had begun its response (a line was read): swapped or crashed
-    while writing (#758). Raised from the original by ``_stream_llm_tokens`` so a caller can tell it from a
-    server that never answered, whatever it had yielded (a reasoning model's tokens are buffered, not yielded)."""
+_RESPONSE_STARTED = "_harbor_clerk_response_started"
+
+
+def _response_started(exc: BaseException) -> bool:
+    """Whether ``_stream_llm_tokens`` marked this transport error as raised after the model server had begun its
+    response (a line was read): swapped, crashed or stalled while writing (#758), not a server that never
+    answered, whatever it had yielded (a reasoning model's tokens are buffered, not yielded)."""
+    return bool(getattr(exc, _RESPONSE_STARTED, False))
 
 
 async def _stream_llm_tokens(
@@ -444,8 +448,10 @@ async def _stream_llm_tokens(
             )
             yield joined
     except httpx.TransportError as exc:
-        if started and not isinstance(exc, _ResponseCut):
-            raise _ResponseCut(f"{type(exc).__name__}: {exc}") from exc
+        if started:
+            # Marked, not wrapped: the original's class (a ReadTimeout is a stall, a ReadError a reset) still says
+            # how the server failed, to error_code and to the message.
+            setattr(exc, _RESPONSE_STARTED, True)
         raise
     finally:
         await response_obj.aclose()
@@ -2114,14 +2120,20 @@ async def research_stream(
                 # A reset mid-stream (server swapped or crashed while writing) must land here too: escaping to the
                 # outer handler called it an unexpected internal error and marked the task failed (#690).
                 logger.error("LLM transport error during synthesis: %s: %r", type(exc).__name__, exc)
-                if isinstance(exc, _ResponseCut):
+                if _response_started(exc):
                     # Lost mid-report (#758): the server had begun to answer (report text, or a reasoning model's
                     # buffered thinking), so it was running: not the advice to activate a model. The task is
                     # interrupted with its notes, as before, and a resume writes the report again.
-                    default = (
-                        "The connection to the model server was lost while the report was being written; "
-                        "resume the research to write it again."
-                    )
+                    if isinstance(exc, httpx.TimeoutException):
+                        default = (
+                            "The model server stopped responding while the report was being written (timed out); "
+                            "resume the research to write it again."
+                        )
+                    else:
+                        default = (
+                            "The connection to the model server was lost while the report was being written; "
+                            "resume the research to write it again."
+                        )
                 else:
                     default = "LLM server is not running. Select and activate a model in Settings."
                 message = server_unready_message(default, exc=exc)

@@ -7,6 +7,7 @@ Only a refused connection or a 503 reads as starting: a read timeout or a connec
 something else, and keeps the old text.
 """
 
+import asyncio
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -352,6 +353,99 @@ async def test_outside_compose_research_lost_mid_report_says_so_not_activate_a_m
     async with research_module.async_session_factory() as session:
         state = await session.get(ResearchState, conv.conversation_id)
     assert state.status == "interrupted" and state.error == f"Synthesis failed: {MID_REPORT}"
+
+
+MID_REPORT_TIMED_OUT = (
+    "The model server stopped responding while the report was being written (timed out); "
+    "resume the research to write it again."
+)
+
+
+@pytest.mark.asyncio
+async def test_research_stalled_mid_report_says_it_timed_out(
+    db_session,
+    admin_user,
+    unscoped_research_state,  # noqa: F811
+    mock_research_session_factory,  # noqa: F811
+):
+    """A read timeout after the report began is a stall, not a lost connection: said so, as chat says it."""
+    from harbor_clerk.models.research_state import ResearchState
+
+    conv, _ = unscoped_research_state
+    errors = await _research(conv, admin_user, _cut_after_one_token(httpx.ReadTimeout("stalled")))
+    assert errors and errors[-1]["message"] == MID_REPORT_TIMED_OUT, errors
+    async with research_module.async_session_factory() as session:
+        state = await session.get(ResearchState, conv.conversation_id)
+    assert state.status == "interrupted" and state.error == f"Synthesis failed: {MID_REPORT_TIMED_OUT}"
+
+
+@pytest.mark.parametrize(
+    ("exc", "code"),
+    [
+        pytest.param(httpx.ReadTimeout("stalled"), "timeout", id="timeout"),
+        pytest.param(httpx.ReadError("reset"), "unreachable", id="reset"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_transport_error_after_the_response_began_keeps_its_class(exc, code):
+    """The stream raises the original exception, marked as after the response began, not a wrapper: its class
+    still gives error_code and an isinstance check the kind of failure."""
+    from unittest.mock import MagicMock
+
+    from harbor_clerk.error_text import error_code
+
+    client = MagicMock()
+    client.send = _cut_after_one_token(exc)
+    with pytest.raises(httpx.TransportError) as raised:
+        async with asyncio.timeout(10):
+            _ = [t async for t in research_module._stream_llm_tokens(client, "http://llm", [])]
+    assert raised.value is exc and research_module._response_started(raised.value)
+    assert error_code(raised.value) == code
+
+
+@pytest.mark.asyncio
+async def test_a_transport_error_before_the_response_began_is_not_marked():
+    from unittest.mock import MagicMock
+
+    def make(*_a, **_k):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status = MagicMock()
+
+        async def aiter_lines():
+            raise httpx.ReadTimeout("no first line")
+            yield  # an async generator
+
+        resp.aiter_lines = aiter_lines
+        resp.aclose = AsyncMock()
+        return resp
+
+    client = MagicMock()
+    client.send = AsyncMock(side_effect=make)
+    with pytest.raises(httpx.ReadTimeout) as raised:
+        async with asyncio.timeout(10):
+            _ = [t async for t in research_module._stream_llm_tokens(client, "http://llm", [])]
+    assert not research_module._response_started(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_ask_stalled_mid_answer_says_it_timed_out(
+    db_session,
+    admin_user,
+    chat_session_factory,  # noqa: F811
+    monkeypatch,
+):
+    from tests.test_chat_time_budget import _chunk
+
+    def stall(n, i):
+        raise httpx.ReadTimeout("stalled")
+
+    conv = await _conversation(db_session, admin_user)
+    client, _ = _mock_client([[_chunk(content="The answer begins"), "data: [DONE]"]], on_line=stall)
+    text, _, _ = await _drive(conv.conversation_id, admin_user, client, _Clock(), monkeypatch, budget=0.0)
+    assert text.startswith(
+        "The answer begins\n\n_The model server failed while the answer was being written (timed out)"
+    )
 
 
 @pytest.mark.asyncio
