@@ -136,6 +136,18 @@ async def test_a_restore_keeps_updated_at(db_session, hidden):
     assert (after.status, after.updated_at) == ("active", LONG_AGO)
 
 
+async def test_a_delete_then_a_restore_within_one_flush_is_a_restore(db_session):
+    """removed, then deleted, then active before a flush: net, a hidden row came back, which
+    leaves updated_at; the bump the delete took is undone."""
+    doc = await _stored_document(db_session, status="removed")
+    doc = await _reloaded(db_session, doc.doc_id)
+    doc.status = "deleted"
+    doc.status = "active"
+    await db_session.commit()
+    after = await _reloaded(db_session, doc.doc_id)
+    assert (after.status, after.updated_at) == ("active", LONG_AGO)
+
+
 async def test_deleting_a_hidden_document_moves_updated_at(db_session):
     """removed to deleted is a change into a purge-clock status: the clock restarts at the delete."""
     doc = await _stored_document(db_session, status="removed")

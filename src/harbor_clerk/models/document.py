@@ -112,8 +112,10 @@ class Document(Base):
         counts as changed. A change into ``deleted`` or ``removed`` replaces any
         ``updated_at`` written earlier in the same unit of work.
 
-        A write back before the next flush (``deleted`` then ``active``) undoes
-        this hook's own bump: ``updated_at`` returns to the value last loaded or
+        A later write in the same flush that is not itself a change into
+        ``deleted`` or ``removed`` (back to the old status, or on to ``active``:
+        ``removed``, ``deleted``, ``active`` is a restore) undoes this hook's own
+        bump: ``updated_at`` returns to the value last loaded or
         flushed, not to one written by hand before the first status write (the
         bump already replaced it). One written by hand after the bump is kept.
         With ``updated_at`` not loaded (expired, or never read) there is nothing
@@ -131,11 +133,7 @@ class Document(Base):
             stamp = datetime.now(UTC)
             self.updated_at = stamp
             self._status_bump = stamp
-        elif (
-            committed == value
-            and (stamp := getattr(self, "_status_bump", None)) is not None
-            and self.__dict__.get("updated_at") is stamp
-        ):
+        elif (stamp := getattr(self, "_status_bump", None)) is not None and self.__dict__.get("updated_at") is stamp:
             before = state.attrs.updated_at.history.deleted
             if before:
                 self.updated_at = before[0]
