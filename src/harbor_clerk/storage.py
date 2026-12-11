@@ -194,21 +194,28 @@ class FilesystemBackend(StorageBackend):
         self._base = Path(settings.storage_path).expanduser()
 
     def _path(self, bucket: str, key: str) -> Path:
-        """The file for ``key``, which must lie strictly inside the bucket directory.
+        """The file for ``key``, which must lie strictly inside the bucket directory, lexically.
 
-        Keys are built by the server, but a key is checked here too (#853): one
-        `is_safe_key` refuses (an empty, `.` or `..` segment) is refused outright, and the resolved path
-        must stay under the resolved bucket root, so neither a dot segment nor
-        an absolute key nor a symlink can reach outside storage. Raises
-        ValueError otherwise.
+        Buckets and keys are written by the server, but both are checked here
+        too (#853). The bucket must be one safe segment (no ``/``, not empty,
+        ``.`` or ``..``), and the key must pass `is_safe_key` (no empty, ``.``
+        or ``..`` segment, so no absolute key either). The normalised path must
+        then lie under the bucket directory. Raises ValueError otherwise.
+
+        Lexical, not resolved: a symlink inside the bucket is followed, as it
+        always was, so a subdirectory moved to another volume and linked back
+        keeps working. What a symlink in storage points at is the operator's
+        choice; no key can name a path outside the bucket by itself.
         """
+        if "/" in bucket or not is_safe_key(bucket):
+            raise ValueError(f"storage bucket is not a single safe segment: {bucket!r}")
         if not is_safe_key(key):
             raise ValueError(f"storage key has an empty, '.' or '..' segment: {key!r}")
-        root = (self._base / bucket).resolve()
-        path = self._base / bucket / key
-        resolved = path.resolve()
-        if resolved == root or not resolved.is_relative_to(root):
-            raise ValueError(f"storage key resolves outside its bucket: {key!r}")
+        root = self._base / bucket
+        path = root / key
+        normalised, normal_root = os.path.normpath(path), os.path.normpath(root)
+        if normalised == normal_root or not Path(normalised).is_relative_to(normal_root):
+            raise ValueError(f"storage key lies outside its bucket: {key!r}")
         return path
 
     def put_object(

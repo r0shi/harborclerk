@@ -441,12 +441,21 @@ def test_fs_path_refuses_a_dot_or_empty_segment(fs_backend, key):
         fs_backend.put_object("b", key, io.BytesIO(b"x"), 1)
 
 
-def test_fs_path_refuses_a_key_resolving_to_the_bucket_root(fs_backend, tmp_path):
-    """A symlink to the bucket directory itself names no object."""
+@pytest.mark.parametrize("bucket", ["..", ".", "", "/etc", "a/b", "b/.."])
+def test_fs_path_refuses_a_bucket_that_is_not_one_safe_segment(fs_backend, bucket):
+    with pytest.raises(ValueError, match="bucket"):
+        fs_backend.get_object(bucket, "hosts")
+
+
+@pytest.mark.parametrize("key", ["..", "a/../..", "a/..", "/abs"])
+def test_fs_path_containment_holds_even_without_the_segment_rule(fs_backend, monkeypatch, key):
+    """The lexical containment check is its own guard, not only a consequence of is_safe_key."""
+    import harbor_clerk.storage as storage_mod
+
+    monkeypatch.setattr(storage_mod, "is_safe_key", lambda _key: True)
     fs_backend.ensure_bucket("b")
-    (tmp_path / "b" / "root").symlink_to(tmp_path / "b")
     with pytest.raises(ValueError, match="outside"):
-        fs_backend.get_object("b", "root")
+        fs_backend._path("b", key)
 
 
 def test_object_exists_is_false_for_a_refused_key(fs_backend):
@@ -456,14 +465,20 @@ def test_object_exists_is_false_for_a_refused_key(fs_backend):
     assert fs_backend.object_exists("b", "a/..") is False
 
 
-def test_fs_path_refuses_a_key_through_a_symlink_out_of_the_bucket(fs_backend, tmp_path):
+def test_a_subdirectory_symlinked_to_another_volume_works_end_to_end(fs_backend, tmp_path):
+    """`originals/docs` moved elsewhere and linked back: every object under it still reads, writes and deletes."""
     fs_backend.ensure_bucket("b")
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (tmp_path / "b" / "link").symlink_to(outside)
-    with pytest.raises(ValueError, match="outside"):
-        fs_backend.put_object("b", "link/file.txt", io.BytesIO(b"x"), 1)
-    assert not (outside / "file.txt").exists()
+    elsewhere = tmp_path / "other-volume" / "docs"
+    elsewhere.mkdir(parents=True)
+    (tmp_path / "b" / "docs").symlink_to(elsewhere)
+
+    fs_backend.put_object("b", "docs/d1/a.pdf", io.BytesIO(b"pdf"), 3)
+    assert (elsewhere / "d1" / "a.pdf").read_bytes() == b"pdf"
+    assert fs_backend.object_exists("b", "docs/d1/a.pdf") is True
+    assert fs_backend.get_object("b", "docs/d1/a.pdf").read() == b"pdf"
+    fs_backend.remove_object("b", "docs/d1/a.pdf")
+    assert fs_backend.object_exists("b", "docs/d1/a.pdf") is False
+    assert (tmp_path / "b" / "docs").is_symlink(), "the link itself is left in place"
 
 
 def test_fs_path_admits_a_dotted_name_that_is_not_a_dot_segment(fs_backend):
