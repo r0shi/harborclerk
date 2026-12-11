@@ -103,7 +103,9 @@ class Document(Base):
         Judged against the committed status (attribute history, no SQL): a new
         object (constructor kwargs) is left alone, a write of the status the row
         already has is no change, and a write back to it within one flush
-        (``deleted`` then ``active``) undoes this hook's own bump. A status that
+        (``deleted`` then ``active``) undoes this hook's own bump, back to the
+        loaded ``updated_at``; with ``updated_at`` not loaded (expired, or never
+        read) there is nothing to go back to, and the bump stays. A status that
         was never loaded counts as changed.
         """
         state = inspect(self)
