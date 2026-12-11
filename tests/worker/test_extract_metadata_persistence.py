@@ -527,9 +527,13 @@ async def test_extract_stage_backfills_email_columns_on_legacy_eml(db_session, t
 
 
 @pytest.mark.asyncio
-async def test_legacy_eml_backfill_leaves_updated_at_of_a_row_deleted_during_extract(db_session, tmp_path: Path):
-    """#618: a DELETE while the legacy backfill extracts must keep its updated_at (the purge's
-    delete time), not have it slid back to the send date, which would purge the row at once."""
+@pytest.mark.parametrize("hidden", ["deleted", "removed"])
+async def test_legacy_eml_backfill_leaves_updated_at_of_a_row_deleted_during_extract(
+    db_session, tmp_path: Path, hidden
+):
+    """#618: a DELETE (or a watcher hide) while the legacy backfill extracts must keep its updated_at
+    (the purge's delete time), not have it slid back to the send date, which would purge the row at once.
+    The guard is "not active", so a hidden row is held to it as well as a deleted one."""
     from datetime import UTC, datetime, timedelta
     from unittest.mock import patch
 
@@ -537,9 +541,9 @@ async def test_legacy_eml_backfill_leaves_updated_at_of_a_row_deleted_during_ext
     from harbor_clerk.worker.stages.extract import run_extract
 
     eml_bytes = (
-        b"From: alice@example.com\r\nSubject: Old mail\r\nMessage-ID: <legacy-deleted@example.com>\r\n"
-        b"Date: Tue, 01 Jan 2019 12:00:00 +0000\r\n\r\nBody.\r\n"
-    )
+        f"From: alice@example.com\r\nSubject: Old mail\r\nMessage-ID: <legacy-{hidden}@example.com>\r\n"
+        "Date: Tue, 01 Jan 2019 12:00:00 +0000\r\n\r\nBody.\r\n"
+    ).encode()
     source = tmp_path / "old.eml"
     source.write_bytes(eml_bytes)
     doc = Document(
@@ -561,7 +565,7 @@ async def test_legacy_eml_backfill_leaves_updated_at_of_a_row_deleted_during_ext
     def _deleted_meanwhile(_data, _mime):
         other = get_sync_session()
         try:
-            other.execute(select(Document).where(Document.doc_id == doc_id)).scalar_one().status = "deleted"
+            other.execute(select(Document).where(Document.doc_id == doc_id)).scalar_one().status = hidden
             other.commit()
         finally:
             other.close()
@@ -577,7 +581,7 @@ async def test_legacy_eml_backfill_leaves_updated_at_of_a_row_deleted_during_ext
     finally:
         sync_session.close()
     assert refreshed.email_date_sent == datetime(2019, 1, 1, 12, tzinfo=UTC), "premise: the backfill ran"
-    assert refreshed.status == "deleted"
+    assert refreshed.status == hidden
     assert refreshed.updated_at > before, "updated_at slid back to the send date"
 
 
