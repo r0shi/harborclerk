@@ -220,8 +220,9 @@ def _restore_worker_signal_state():
             if fd is not None and (saved is None or fd not in saved[1:]):
                 os.close(fd)
         entry._shutdown, entry._wakeup_r, entry._wakeup_w = saved if saved is not None else (False, None, None)
-    # Only a descriptor that is still open goes back: a number closed during the test (and
-    # perhaps reused since) would have the C signal handler write bytes into someone else's file.
+    # Only a descriptor that is still open goes back, so a number closed during the test is
+    # never reinstalled. This cannot tell a reused number from the original (fstat succeeds on
+    # either); that is safe today because the wakeup fd before every test is -1.
     if wakeup_fd != -1 and _fd_is_open(wakeup_fd):
         signal.set_wakeup_fd(wakeup_fd)
 
