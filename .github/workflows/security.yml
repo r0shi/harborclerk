@@ -73,7 +73,6 @@ jobs:
           # The pin lives in this run: string, where Dependabot never looks:
           # bump it by hand.
           audit_npm=npm@11.21.3
-          npx --yes "$audit_npm" --version || true
           # npm audit exits non-zero for two different reasons: a high/critical
           # advisory, which must fail this job, and a request the advisory
           # endpoint refused or dropped (the legacy endpoint's brownouts failed
@@ -83,6 +82,7 @@ jobs:
           # instead. A report decides on its advisories alone, whatever the exit
           # code, on the first attempt; only a run with no report is retried, once.
           report=/tmp/npm-audit.json
+          cause=""
           attempt() {
             local rc=0
             npx --yes "$audit_npm" audit --audit-level=high --json > "$report" 2> /tmp/npm-audit.err || rc=$?
@@ -90,13 +90,19 @@ jobs:
               jq -r '.vulnerabilities[] | "  [\(.severity)] \(.name) \(.range)"' "$report"
               total=$(jq '.metadata.vulnerabilities.total // 0' "$report")
               blocking=$(jq '(.metadata.vulnerabilities.high // 0) + (.metadata.vulnerabilities.critical // 0)' "$report")
-              echo "npm audit (exit $rc): $total advisory(ies) total, $blocking high/critical"
+              echo "npm audit (exit $rc): $total vulnerable package(s), $blocking of them high/critical"
               if [ "$blocking" -ne 0 ]; then return 1; fi
               return 0
             fi
             echo "npm audit exited $rc without a report:"
             cat /tmp/npm-audit.err
             head -c 4000 "$report"; echo
+            # Name the cause: npx failing to fetch the pinned npm is not the endpoint.
+            if npx --yes "$audit_npm" --version > /dev/null 2>&1; then
+              cause="the audit request failed; the advisory endpoint may be down"
+            else
+              cause="npx could not fetch $audit_npm"
+            fi
             return 2
           }
           for try in 1 2; do
@@ -108,11 +114,11 @@ jobs:
               exit 1
             fi
             if [ "$try" -eq 1 ]; then
-              echo "::warning::npm audit failed without producing a report (not an advisory); retrying once in 30 s"
+              echo "::warning::npm audit failed without producing a report (not an advisory; $cause); retrying once in 30 s"
               sleep 30
             fi
           done
-          echo "::error::npm audit failed twice without producing a report; the advisory endpoint may be down"
+          echo "::error::npm audit failed twice without producing a report; $cause"
           exit 1
 
   container-scan:
