@@ -75,6 +75,30 @@ macOS native:
 
 Docker:
 
+- Run `scripts/docker-smoke.sh` first. It builds this checkout on fresh volumes
+  as a separate Compose project (`hcsmoke-<random>`, gateway on
+  `127.0.0.1:18443`; it refuses to start if anything already listens there)
+  with a throwaway admin and master key. The stack never reads your `.env`, the
+  variables `docker-compose.yml` interpolates are unset from the script's
+  shell, and the script's Python runs in a private venv, not the checkout's
+  `.venv`. It checks ingest with OCR and headings, Search, Find All, citations,
+  uploads and downloads, MCP with a search-tier key, Ask and Research, then
+  scans every service's logs (an `ERROR`, `CRITICAL`, `FATAL` or `PANIC` record
+  or line fails the run, and so does a traceback, unless it belongs to a
+  lower-level record such as a handled fallback logged at `WARNING`), and tears
+  down only its own project. Every check must PASS. `kill` or Ctrl-C stops it
+  at once and still tears down, exiting 143 or 130. The last line of its output is always `SUMMARY <json>`:
+  every check's result, or, when the run failed before the checks ran, the
+  stage that failed; the exit code agrees with it. On a failure the build, `up`
+  and service logs stay in `data/smoke-watch/<project>/logs/`. `SMOKE_KEEP=1`
+  leaves the stack up, keeps the temp directory holding the admin credentials,
+  and prints how to tear it down. `SMOKE_MODEL=<curated id>` picks the local
+  model, which must support Research. The checkout must be on a path the
+  Docker VM shares (colima shares `$HOME` by default; a checkout under
+  `/private/tmp` is not visible to it). It needs about 60 GB free on the Docker
+  VM disk and takes 30–60 minutes, most of it building images. The acceptance
+  suite cannot target Compose, so this covers the automatable areas; the steps
+  below still cover the UI and first-run behaviour.
 - Give the Docker VM at least 12 GB of memory (8 GB cannot run the default local
   model; `llama-server` is OOM-killed on the first Ask) and start with
   `docker compose up --build`.

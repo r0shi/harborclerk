@@ -58,3 +58,6 @@ research-debugging/
 # implementation plans stay public under docs/superpowers/.
 /docs/strategy/
 *.profraw
+
+# Watched folder of scripts/docker-smoke.sh
+data/smoke-watch/

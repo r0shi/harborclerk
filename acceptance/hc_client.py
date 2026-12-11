@@ -339,6 +339,51 @@ class HarborClerk:
                     raise TimeoutError(f"ask exceeded {timeout_s:.0f}s after {len(events)} events; last: {kinds}")
         return events
 
+    def stream_research(
+        self, question: str, *, timeout_s: float, **body: Any
+    ) -> tuple[str | None, list[dict[str, Any]]]:
+        """Start a Research run and drain its SSE stream until a `done` or `error`
+        event, or the stream's end. Returns the run's id (the X-Research-Id header)
+        and every event. `timeout_s` is the whole run's budget, as in `stream_ask`.
+        Like `request()`, a logged-in session refreshes once on a 401 and retries:
+        nothing has started when the start request is refused."""
+        for attempt in (1, 2):
+            events: list[dict[str, Any]] = []
+            deadline = time.monotonic() + timeout_s
+            with self._http.stream(
+                "POST",
+                "/api/research",
+                json={"question": question, **body},
+                timeout=httpx.Timeout(connect=10, read=min(timeout_s, 300), write=10, pool=10),
+            ) as r:
+                if r.status_code == 401 and attempt == 1 and self._session_user:
+                    r.read()
+                    try:
+                        self.refresh()
+                    except httpx.HTTPStatusError:
+                        pass
+                    else:
+                        continue
+                if r.status_code >= 400:
+                    r.read()
+                    raise httpx.HTTPStatusError(
+                        f"research -> {r.status_code}: {r.text[:300]}", request=r.request, response=r
+                    )
+                research_id = r.headers.get("X-Research-Id")
+                for line in r.iter_lines():
+                    if line.startswith("data: ") and line[6:].strip():
+                        event = json.loads(line[6:])
+                        events.append(event)
+                        if event.get("type") in ("done", "error"):
+                            break
+                    if time.monotonic() > deadline:
+                        kinds = [e.get("type") for e in events[-5:]]
+                        raise TimeoutError(
+                            f"research {research_id} exceeded {timeout_s:.0f}s after {len(events)} events; last: {kinds}"
+                        )
+                return research_id, events
+        raise AssertionError("unreachable: the second attempt returns or raises")
+
 
 class McpSession:
     """Synchronous façade over `mcp.ClientSession` on streamable HTTP, one
