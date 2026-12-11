@@ -353,3 +353,15 @@ def test_a_config_json_target_too_small_for_the_env_overlap_clamps_naming_the_va
     assert got == (1000, 499)
     assert "chunk_overlap=600 is not under half of chunk_target_size=1000" in caplog.text
     assert "chunk_target_size=1600" not in caplog.text, "a warning about a target that is not in effect"
+
+
+def test_get_settings_clamps_an_env_pair_when_there_is_no_config_json(monkeypatch, caplog):
+    from harbor_clerk import config as _config
+
+    for name in ("CHUNK_TARGET_SIZE", "NATIVE_CONFIG_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CHUNK_OVERLAP", "900")
+    monkeypatch.setattr(_config, "_settings", None)
+    s = _config.get_settings()
+    assert (s.chunk_target_size, s.chunk_overlap) == (1000, 499)
+    assert "chunk_overlap=900 is not under half of chunk_target_size=1000" in caplog.text
