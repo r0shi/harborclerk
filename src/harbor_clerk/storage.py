@@ -197,18 +197,19 @@ class FilesystemBackend(StorageBackend):
         """The file for ``key``, which must lie strictly inside the bucket directory, lexically.
 
         Buckets and keys are written by the server, but both are checked here
-        too (#853). The bucket must be one safe segment (no ``/``, not empty,
-        ``.`` or ``..``), and the key must pass `is_safe_key` (no empty, ``.``
-        or ``..`` segment, so no absolute key either). The normalised path must
-        then lie under the bucket directory. Raises ValueError otherwise.
+        too (#853). Both must pass `is_safe_key`: no empty, ``.`` or ``..``
+        segment, so neither can be absolute. A bucket may have several segments
+        (``MINIO_BUCKET=harbor/originals`` is a nested directory, as it always
+        was). The normalised path must then lie under the bucket directory.
+        Raises ValueError otherwise.
 
         Lexical, not resolved: a symlink inside the bucket is followed, as it
         always was, so a subdirectory moved to another volume and linked back
         keeps working. What a symlink in storage points at is the operator's
         choice; no key can name a path outside the bucket by itself.
         """
-        if "/" in bucket or not is_safe_key(bucket):
-            raise ValueError(f"storage bucket is not a single safe segment: {bucket!r}")
+        if not is_safe_key(bucket):
+            raise ValueError(f"storage bucket has an empty, '.' or '..' segment: {bucket!r}")
         if not is_safe_key(key):
             raise ValueError(f"storage key has an empty, '.' or '..' segment: {key!r}")
         root = self._base / bucket

@@ -441,10 +441,22 @@ def test_fs_path_refuses_a_dot_or_empty_segment(fs_backend, key):
         fs_backend.put_object("b", key, io.BytesIO(b"x"), 1)
 
 
-@pytest.mark.parametrize("bucket", ["..", ".", "", "/etc", "a/b", "b/.."])
-def test_fs_path_refuses_a_bucket_that_is_not_one_safe_segment(fs_backend, bucket):
+@pytest.mark.parametrize("bucket", ["..", ".", "", "/etc", "b/..", "a//b", "a/"])
+def test_fs_path_refuses_a_bucket_with_an_unsafe_segment(fs_backend, bucket):
     with pytest.raises(ValueError, match="bucket"):
         fs_backend.get_object(bucket, "hosts")
+
+
+def test_a_nested_bucket_still_works_end_to_end(fs_backend, tmp_path):
+    """MINIO_BUCKET=harbor/originals was a nested directory before #853, and stays one."""
+    fs_backend.ensure_bucket("harbor/originals")
+    fs_backend.put_object("harbor/originals", "docs/d1/a.pdf", io.BytesIO(b"pdf"), 3)
+    assert (tmp_path / "harbor" / "originals" / "docs" / "d1" / "a.pdf").read_bytes() == b"pdf"
+    assert fs_backend.object_exists("harbor/originals", "docs/d1/a.pdf") is True
+    assert fs_backend.get_object("harbor/originals", "docs/d1/a.pdf").read() == b"pdf"
+    assert [o["key"] for o in fs_backend.list_objects("harbor/originals", recursive=True)] == ["docs/d1/a.pdf"]
+    fs_backend.remove_object("harbor/originals", "docs/d1/a.pdf")
+    assert fs_backend.object_exists("harbor/originals", "docs/d1/a.pdf") is False
 
 
 @pytest.mark.parametrize("key", ["..", "a/../..", "a/..", "/abs"])
