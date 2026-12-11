@@ -564,8 +564,10 @@ async def upload_file_to_session(
 
     if us.auto_confirm:
         # Auto-confirm: create Document directly with all content fields
+        # The user's filename names the document, as in review-mode confirm; the
+        # safe name is only the storage key's last segment (#853).
+        title = fname.rsplit(".", 1)[0] if "." in fname else fname
         safe_name = safe_object_name(fname)
-        title = safe_name.rsplit(".", 1)[0] if "." in safe_name else safe_name
         new_doc_id = uuid.uuid4()
         canonical_key = f"originals/docs/{new_doc_id}/{safe_name}"
 
@@ -579,7 +581,7 @@ async def upload_file_to_session(
         doc = Document(
             doc_id=new_doc_id,
             title=title,
-            canonical_filename=safe_name,
+            canonical_filename=fname,
             sha256=sha256_bytes,
             pipeline_status=PipelineStatus.queued,
             mime_type=mime,

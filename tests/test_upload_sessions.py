@@ -639,6 +639,8 @@ async def test_session_auto_confirm_upload_stores_a_partial_prefixed_name_under_
     db_session.expire_all()
     doc = (await db_session.execute(select(Document).where(Document.doc_id == doc_id))).scalar_one()
     assert doc.original_object_key == f"originals/docs/{doc_id}/_{_PARTIAL_NAME}"
+    # The safe name is the key only; the document keeps the user's filename, as review-mode confirm does.
+    assert (doc.title, doc.canonical_filename) == (".partial-notes", _PARTIAL_NAME)
 
 
 async def test_confirm_new_version_of_a_dot_named_upload_stores_under_a_file_name(
