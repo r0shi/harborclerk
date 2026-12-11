@@ -484,13 +484,26 @@ def _is_plausible_query(q: object) -> bool:
     return len(words) >= 1
 
 
+# How many document titles the sweep strategy's planning prompt lists.
+_SWEEP_DOC_LIST_LIMIT = 50
+
+
 async def _fetch_document_list(
     user_id: uuid.UUID | None,
     user_scope: UserScope | None = None,
 ) -> list[dict]:
-    """Get corpus document list for sweep strategy."""
+    """The titles the sweep strategy's planning prompt lists: active documents only, within the folder scope.
+
+    A document is ``active``, ``deleted`` (by the user, ``api/routes/documents.py``, or its mail label gone,
+    ``mail/document_lifecycle.py``) or ``removed`` (its watched file gone, ``watcher/visibility.py``). This read ``"ready"``, which none ever is, so the list was always empty and the sweep
+    planned from the topic summary alone (#921). Capped at what the prompt shows."""
     async with async_session_factory() as session:
-        query = select(Document.doc_id, Document.title).where(Document.status == "ready").order_by(Document.title)
+        query = (
+            select(Document.doc_id, Document.title)
+            .where(Document.status == "active")
+            .order_by(Document.title)
+            .limit(_SWEEP_DOC_LIST_LIMIT)
+        )
         if user_scope and user_scope.folder_ids:
             query = apply_folder_scope(query, user_scope.folder_ids)
         result = await session.execute(query)
@@ -575,7 +588,7 @@ async def _plan_queries(
     if topic_hint:
         user_content += f"\n\nCorpus topics:\n{topic_hint}"
     if doc_list:
-        doc_text = "\n".join(f"- {d['title']}" for d in doc_list[:50])
+        doc_text = "\n".join(f"- {d['title']}" for d in doc_list[:_SWEEP_DOC_LIST_LIMIT])
         user_content += f"\n\nDocuments in corpus:\n{doc_text}"
     # The LLM is the sole query source now (corpus seeding removed); ask it
     # for the full budget — it is a far better generator than the deleted
