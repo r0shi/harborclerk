@@ -1,7 +1,16 @@
-# Never in an image's build context. docker/app.Dockerfile copies the whole checkout
-# (`COPY . /app`) to build the wheel, which needs only pyproject.toml, uv.lock, src/,
-# alembic/ and alembic.ini; the other Dockerfiles copy named paths only.
-# The operator's secrets:
+# Left out of the build context of every image docker-compose.yml and CI build (context ".").
+# None of these paths is, or holds, a COPY or bind-mount source in docker/*.Dockerfile, and
+# tests/test_docker_smoke_script.py keeps it that way. Without them, `COPY . /app` and
+# `COPY frontend/ .` would merge the host's .venv and node_modules over the image's own.
+
+# Host-local environments and checkouts
+**/.venv/
+**/node_modules/
+.worktrees/
+.claude/worktrees/
+# Git metadata: the wheel's version is static (pyproject.toml), and no build step reads it
+.git
+# The operator's secrets
 .env
-# Watched folders and scripts/docker-smoke.sh's runs (fixtures, logs):
+# Watched folders, and scripts/docker-smoke.sh's runs (fixtures, logs)
 data/

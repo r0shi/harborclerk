@@ -11,15 +11,21 @@ from __future__ import annotations
 import ast
 import base64
 import dataclasses
+import fnmatch
 import inspect
 import io
+import itertools
 import json
+import os
 import pathlib
 import re
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
+import time
+import types
 from contextlib import redirect_stdout
 from typing import Any
 
@@ -228,8 +234,10 @@ def test_shell_script_is_scoped_to_its_own_project():
     text = SH.read_text()
     code = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
     compose_lines = [ln for ln in code if "docker compose" in ln and not ln.lstrip().startswith("echo ")]
-    # Every Compose call goes through DC, which names this run's project.
-    assert len(compose_lines) == 1 and compose_lines[0].startswith('DC=(docker compose -p "$PROJECT" '), compose_lines
+    # Every Compose call goes through DC, which names this run's project. Its first value, set
+    # before the traps, is a placeholder cleanup never runs (no smoke.env exists yet).
+    assert compose_lines[0] == "DC=(docker compose)", compose_lines
+    assert len(compose_lines) == 2 and compose_lines[1].startswith('DC=(docker compose -p "$PROJECT" '), compose_lines
     assert re.search(r'^PROJECT="hcsmoke-\$\(od -An -N4 -tx1 /dev/urandom', text, re.M), (
         "the project name is not unique"
     )
@@ -239,7 +247,15 @@ def test_shell_script_is_scoped_to_its_own_project():
     assert text.index("down -v") > text.index("cleanup() {") and text.index("trap cleanup EXIT") > text.index("down -v")
     # Fails rather than carrying on: errexit, a checked `up`, a port check before it, bounded curls.
     assert "set -euo pipefail" in text
-    assert re.search(r'^if ! "\$\{DC\[@\]\}" up -d ', text, re.M)
+    assert re.search(r'^if ! run_child "\$\{DC\[@\]\}" up -d ', text, re.M)
+    # Every long command runs under run_child, so a signal is acted on at once.
+    for long_cmd in (
+        r"^run_child uv sync ",
+        r'^  if ! run_child "\$\{DC\[@\]\}" build ',
+        r"^  run_child sleep 10$",
+        r"^run_child env SMOKE_BASE=",
+    ):
+        assert re.search(long_cmd, text, re.M), long_cmd
     # Once before the slow parts, and again after the build, right before `up`.
     assert text.index("port_free ||") < text.index("uv sync")
     assert text.index("for svc in") < text.rindex("port_free ||") < text.index("up -d")
@@ -274,8 +290,11 @@ def test_shell_script_unsets_what_compose_interpolates(tmp_path):
         assert found == expected and "HARBOR_CLERK_MASTER_KEY" in found, path
     assert {"BARE_VAR", "BRACED"} <= set(_bash(names_of, str(sample)).stdout.split())
     assert 'unset "$v"' in text
-    # Before any variable of the script's own is set, so it cannot unset one of them.
-    assert text.index('unset "$v"') < text.index("ROOT=")
+    # Before the script's own values are set, and no compose variable is one of the script's.
+    assert text.index('unset "$v"') < text.index("ROOT=$(")
+    own = set(re.findall(r"(?<![\w-])([A-Za-z_][A-Za-z0-9_]*)=", text))
+    assert {"WORK", "STAGE", "PORT", "MODEL", "CHILD"} <= own, own
+    assert not (set(_bash(names_of, str(COMPOSE)).stdout.split()) & own), own
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
@@ -308,16 +327,12 @@ def test_final_summary_names_the_stage_that_failed(tmp_path):
     )
 
 
-@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
-@pytest.mark.parametrize("rc", [0, 1])
-def test_cleanup_keeps_the_logs_only_when_the_run_failed(tmp_path, rc):
+def _cleanup_env(tmp_path: pathlib.Path, **extra: str) -> tuple[dict, pathlib.Path, pathlib.Path]:
     work, run_dir = tmp_path / "work", tmp_path / "run"
     for d in (work, run_dir / "watch" / "smoke", run_dir / "staging", run_dir / "logs"):
         d.mkdir(parents=True)
     (run_dir / "logs" / "build.log").write_text("built")
     (work / "admin").write_text("secret")
-    if rc == 0:
-        (work / "summary.json").write_text('{"passed": 1, "failed": 0, "exit": 0, "results": []}')
     env = {
         "PATH": "/usr/bin:/bin",
         "WORK": str(work),
@@ -326,10 +341,25 @@ def test_cleanup_keeps_the_logs_only_when_the_run_failed(tmp_path, rc):
         "STAGING": str(run_dir / "staging"),
         "LOGS": str(run_dir / "logs"),
         "STAGE": "run",
+        "PROJECT": "hcsmoke-test",
+        "BASE": "https://localhost:1",
+        **extra,
     }
+    return env, work, run_dir
+
+
+def _cleanup_script(rc: int, dc: str = "DC=(docker)") -> str:
+    return _shell_function("final_summary") + _shell_function("cleanup") + f"{dc}; (exit {rc}); cleanup"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+@pytest.mark.parametrize("rc", [0, 1])
+def test_cleanup_keeps_the_logs_only_when_the_run_failed(tmp_path, rc):
+    env, work, run_dir = _cleanup_env(tmp_path)
+    if rc == 0:
+        (work / "summary.json").write_text('{"passed": 1, "failed": 0, "exit": 0, "results": []}')
     # No smoke.env in WORK, so cleanup has no project to take down and calls no docker.
-    script = _shell_function("final_summary") + _shell_function("cleanup") + f"DC=(docker); (exit {rc}); cleanup"
-    proc = _bash(script, env=env)
+    proc = _bash(_cleanup_script(rc), env=env)
     assert proc.returncode == rc, proc
     assert proc.stdout.splitlines()[-1].startswith("SUMMARY ")
     assert not work.exists(), "the credentials outlive the run"
@@ -340,6 +370,108 @@ def test_cleanup_keeps_the_logs_only_when_the_run_failed(tmp_path, rc):
         assert not (run_dir / "watch").exists() and not (run_dir / "staging").exists()
 
 
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+@pytest.mark.parametrize("rc", [0, 1])
+def test_smoke_keep_keeps_everything_the_printed_teardown_names(tmp_path, rc):
+    env, work, run_dir = _cleanup_env(tmp_path, SMOKE_KEEP="1")
+    for name in ("smoke.env", "override.yml"):
+        (work / name).write_text("x")
+    if rc == 0:
+        (work / "summary.json").write_text('{"passed": 1, "failed": 0, "exit": 0, "results": []}')
+    dc = 'DC=(docker compose -p "$PROJECT" --env-file "$WORK/smoke.env" -f /dev/null -f "$WORK/override.yml")'
+    # A stub docker: the KEEP branch must not call it.
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "docker").write_text("#!/bin/sh\necho DOCKER-CALLED\n")
+    (tmp_path / "bin" / "docker").chmod(0o755)
+    env["PATH"] = f"{tmp_path / 'bin'}:/usr/bin:/bin"
+    proc = _bash(_cleanup_script(rc, dc), env=env)
+    assert proc.returncode == rc, proc
+    assert "DOCKER-CALLED" not in proc.stdout
+    assert proc.stdout.splitlines()[-1].startswith("SUMMARY ")
+    assert (work / "admin").read_text() == "secret" and (run_dir / "watch" / "smoke").is_dir()
+    teardown = next(ln for ln in proc.stdout.splitlines() if " down -v " in ln).strip()
+    words = shlex.split(teardown.split(" && ")[0])
+    named = [words[i + 1] for i, w in enumerate(words) if w in ("--env-file", "-f")]
+    assert named == [str(work / "smoke.env"), "/dev/null", str(work / "override.yml")]
+    assert all(pathlib.Path(n).exists() for n in named), named
+    assert shlex.split(teardown.split(" && ")[1]) == ["rm", "-rf", str(work), str(run_dir)]
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+def test_a_failure_before_anything_was_set_still_ends_in_a_summary(tmp_path):
+    # As right after the traps are installed: the script's values are all still empty.
+    env = {"PATH": "/usr/bin:/bin", "STAGE": "setup"}
+    script = _shell_function("final_summary") + _shell_function("cleanup")
+    script += (
+        "ROOT= WORK= RUN_DIR= WATCH= STAGING= LOGS= PROJECT= BASE= CHILD=; DC=(docker compose); (exit 128); cleanup"
+    )
+    proc = _bash(script, env=env)
+    assert proc.returncode == 128, proc
+    data = json.loads(proc.stdout.splitlines()[-1][len("SUMMARY ") :])
+    assert data["stage"] == "setup" and data["exit"] == 128
+
+
+def _signal_harness(tmp_path: pathlib.Path) -> str:
+    """The script's run_child, on_signal and trap lines, a cleanup that reports, and a long
+    child that says when SIGTERM reaches it."""
+    traps = "\n".join(ln for ln in SH.read_text().splitlines() if re.match(r"^trap '?on_signal", ln))
+    assert traps.count("on_signal") == 2, traps
+    child = tmp_path / "child.sh"
+    # Its own sleep writes nowhere and dies with it, so only the harness holds the output pipe.
+    child.write_text("trap 'echo child-got-TERM; kill $s; exit 0' TERM\nsleep 30 >/dev/null 2>&1 &\ns=$!\nwait\n")
+    return (
+        "CHILD=\n"
+        + _shell_function("run_child")
+        + _shell_function("on_signal")
+        + 'cleanup() { local rc=$?; echo "cleanup rc=$rc"; exit "$rc"; }\n'
+        + "trap cleanup EXIT\n"
+        + traps
+        + f"\nrun_child sh {child}\necho not-reached\n"
+    )
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+@pytest.mark.parametrize(("sig", "code"), [("TERM", 143), ("INT", 130)])
+def test_a_signal_reaches_the_long_child_and_cleanup_runs_at_once(tmp_path, sig, code):
+    import signal
+
+    proc = subprocess.Popen(
+        ["bash", "-c", _signal_harness(tmp_path)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+    )
+    time.sleep(1)
+    t0 = time.monotonic()
+    proc.send_signal(getattr(signal, f"SIG{sig}"))
+    try:
+        out, _ = proc.communicate(timeout=15)
+    finally:
+        proc.kill()
+    assert time.monotonic() - t0 < 10, "the signal waited for the child"
+    assert proc.returncode == code, out
+    assert "child-got-TERM" in out and f"cleanup rc={code}" in out and "not-reached" not in out, out
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+def test_final_summary_reports_the_scripts_own_exit(tmp_path):
+    # An INT the script passed on as TERM: the Python wrote 143, the script exits 130.
+    (tmp_path / "summary.json").write_text(
+        '{"passed": 2, "failed": 1, "exit": 143, "results": [{"note": "\\"exit\\": 7"}]}'
+    )
+    env = {"PATH": "/usr/bin:/bin", "WORK": str(tmp_path), "STAGE": "run"}
+    line = _bash(_shell_function("final_summary") + "final_summary 130", env=env).stdout.strip()
+    data = json.loads(line[len("SUMMARY ") :])
+    assert data["exit"] == 130 and data["results"] == [{"note": '"exit": 7'}], data
+
+
+def test_the_traps_come_before_anything_that_can_fail():
+    text = "\n".join(ln for ln in SH.read_text().splitlines() if not ln.lstrip().startswith("#"))
+    trap_at = text.index("trap cleanup EXIT")
+    for first_use in ("$(git ", "mktemp", "od -An", "grep -oE", 'cd "$ROOT"'):
+        assert trap_at < text.index(first_use), first_use
+    # Every value cleanup and final_summary read is set before the traps.
+    assert text.index("ROOT= WORK= RUN_DIR= WATCH= STAGING= LOGS= PROJECT= BASE= CHILD=") < trap_at
+    assert text.index("DC=(docker compose)") < trap_at
+
+
 def test_the_summary_is_the_last_thing_the_script_prints():
     body = _shell_function("cleanup")
     tail = body[body.index('final_summary "$rc"') :].splitlines()[1:]
@@ -347,6 +479,51 @@ def test_the_summary_is_the_last_thing_the_script_prints():
     # Every exit goes through cleanup, and the Python writes its summary to the file final_summary prints.
     text = SH.read_text()
     assert "trap cleanup EXIT" in text and 'SMOKE_SUMMARY_FILE="$WORK/summary.json"' in text
+
+
+def test_the_build_loop_builds_every_service_compose_builds():
+    services = yaml.safe_load(COMPOSE.read_text())["services"]
+    built = {name for name, s in services.items() if "build" in s}
+    m = re.search(r"^for svc in ([\w -]+); do$", SH.read_text(), re.M)
+    assert m, "the build loop moved; update this test"
+    # One at a time: a service left out would be built by `up`, in parallel with the rest.
+    assert set(m.group(1).split()) == built
+
+
+def _dockerfile_sources() -> list[str]:
+    """Every COPY source and bind-mount source in docker/*.Dockerfile, but not --from copies."""
+    sources = []
+    for f in sorted((ROOT / "docker").glob("*.Dockerfile")):
+        for line in f.read_text().splitlines():
+            line = line.strip()
+            if line.startswith("COPY ") and "--from=" not in line:
+                sources += [s for s in line.split()[1:-1] if not s.startswith("--")]
+            sources += re.findall(r"type=bind,source=([^,\s]+)", line)
+    assert sources, "found no COPY sources"
+    return sources
+
+
+def test_dockerignore_drops_nothing_a_dockerfile_copies():
+    entries = [
+        ln.strip().rstrip("/")
+        for ln in (ROOT / ".dockerignore").read_text().splitlines()
+        if ln.strip() and not ln.startswith("#")
+    ]
+    assert {"**/.venv", "**/node_modules", ".worktrees", ".claude/worktrees", ".git", ".env", "data"} <= set(entries)
+    for source in _dockerfile_sources():
+        source = source.rstrip("/").removesuffix("*")
+        if source in (".", ""):
+            continue  # the whole context: the ignore list exists to trim it
+        parts = pathlib.PurePosixPath(source).parts
+        ancestors = ["/".join(parts[: i + 1]) for i in range(len(parts))]
+        for entry in entries:
+            bare = entry.removeprefix("**/")
+            hit = any(
+                fnmatch.fnmatch(a, entry)
+                or (entry.startswith("**/") and fnmatch.fnmatch(pathlib.PurePosixPath(a).name, bare))
+                for a in ancestors
+            )
+            assert not hit, f".dockerignore {entry!r} drops {source!r}, which a Dockerfile copies"
 
 
 def test_default_model_is_curated_and_matches_compose():
@@ -439,11 +616,42 @@ def test_refusal_stops_everything_and_exits_2():
 
 
 def test_summary_prints_even_on_an_unexpected_error(monkeypatch):
-    monkeypatch.setattr(smoke, "run_areas", lambda run, areas: (_ for _ in ()).throw(KeyboardInterrupt()))
+    monkeypatch.setattr(smoke, "run_areas", lambda run, areas: (_ for _ in ()).throw(SystemExit(9)))
     out = io.StringIO()
-    with redirect_stdout(out), pytest.raises(KeyboardInterrupt):
+    with redirect_stdout(out), pytest.raises(SystemExit):
         smoke.main(_run(), [])
     assert "SUMMARY " in out.getvalue()
+
+
+@pytest.mark.parametrize(("exc", "code"), [(KeyboardInterrupt(), 130), (smoke.Interrupted(143), 143)])
+def test_an_interrupt_is_a_failure_with_the_signal_exit_code(monkeypatch, exc, code):
+    def interrupted(run, areas):
+        smoke.check("a", "fine", True)
+        raise exc
+
+    monkeypatch.setattr(smoke, "run_areas", interrupted)
+    out = io.StringIO()
+    with redirect_stdout(out):
+        got = smoke.main(_run(), [])
+    data = json.loads(out.getvalue().split("SUMMARY ", 1)[1])
+    assert got == code and data["exit"] == code and data["failed"] == 1, data
+
+
+def test_signal_handlers_raise_once_then_ignore_the_rest():
+    import signal
+
+    saved = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
+    try:
+        smoke.install_signal_handlers()
+        with pytest.raises(smoke.Interrupted) as caught:
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(1)  # the handler runs between bytecodes; this bounds the wait
+        assert caught.value.code == 143
+        assert signal.getsignal(signal.SIGINT) is signal.SIG_IGN
+        assert signal.getsignal(signal.SIGTERM) is signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGINT, saved[0])
+        signal.signal(signal.SIGTERM, saved[1])
 
 
 def test_all_pass_exits_0_and_no_checks_is_a_failure():
@@ -772,6 +980,48 @@ def test_log_scan_passes(line):
     assert smoke.log_errors(line, healthy_at=_HEALTHY) == []
 
 
+_WARN = "2026-12-11 19:01:00,000 WARNING harbor_clerk.worker.stages.summarize Summary generation failed for d1"
+_ERR = "2026-12-11 19:01:00,000 ERROR harbor_clerk.llm.research Revision pass failed; keeping original draft"
+_TB = [
+    "Traceback (most recent call last):",
+    '  File "/app/x.py", line 3, in f',
+    "httpx.ConnectError: error: [Errno 111] Connection refused",
+]
+
+
+def _service_lines(service: str, ts: str, lines: list[str]) -> str:
+    return "\n".join(f"{service}  | {ts} {ln}" for ln in lines)
+
+
+def test_a_warning_with_its_traceback_passes():
+    logs = _service_lines("worker-llm-1", "2026-12-11T19:01:00.100Z", [_WARN, *_TB])
+    assert smoke.log_errors(logs) == []
+
+
+def test_an_error_with_its_traceback_fails():
+    logs = _service_lines("worker-llm-1", "2026-12-11T19:01:00.100Z", [_ERR, *_TB])
+    hits = smoke.log_errors(logs)
+    assert hits and _ERR in hits[0] and any("Traceback" in h for h in hits)
+
+
+def test_a_traceback_later_than_a_warning_is_judged_on_its_own():
+    # A crash's bare traceback after a WARNING record is not that record's.
+    logs = _service_lines("worker-llm-1", "2026-12-11T19:01:00.100Z", [_WARN]) + "\n"
+    logs += _service_lines("worker-llm-1", "2026-12-11T19:05:00.000Z", _TB)
+    assert [h for h in smoke.log_errors(logs) if "Traceback" in h]
+
+
+def test_a_warning_on_one_service_does_not_cover_another():
+    logs = _service_lines("worker-llm-1", "2026-12-11T19:01:00.100Z", [_WARN]) + "\n"
+    logs += _service_lines("worker-io-1", "2026-12-11T19:01:00.100Z", _TB)
+    assert smoke.log_errors(logs)
+
+
+def test_an_allowed_tika_record_takes_its_traceback_with_it():
+    logs = _service_lines("app-1", _T0, [_TIKA, *_TB])
+    assert smoke.log_errors(logs, healthy_at=_HEALTHY) == []
+
+
 def test_tika_allowance_needs_a_healthy_time():
     line = f"app-1  | {_T0} {_TIKA}"
     assert smoke.log_errors(line) == [line]
@@ -868,8 +1118,9 @@ def test_stream_research_returns_what_it_got_when_the_stream_just_ends():
 def test_stream_research_enforces_its_deadline(monkeypatch):
     import acceptance.hc_client as client
 
-    clock = iter([0.0, 100.0, 200.0, 300.0])
-    monkeypatch.setattr(client.time, "monotonic", lambda: next(clock))
+    # Only the client module's clock: time.monotonic itself stays real for httpx and pytest.
+    clock = itertools.count(0.0, 100.0)
+    monkeypatch.setattr(client, "time", types.SimpleNamespace(monotonic=lambda: next(clock), sleep=time.sleep))
     body = _sse({"type": "step"}, {"type": "step"}, {"type": "done"})
     hc = HarborClerk("https://x", transport=httpx.MockTransport(lambda r: httpx.Response(200, content=body)))
     with pytest.raises(TimeoutError, match="exceeded 50s after 1 events"):

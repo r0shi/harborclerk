@@ -39,13 +39,14 @@ import os
 import pathlib
 import re
 import secrets
+import signal
 import string
 import subprocess
 import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from acceptance.fixtures.render import load_groundtruth, materialize
@@ -61,6 +62,27 @@ MODEL_READY_TIMEOUT_S = 1800
 
 class Refused(Exception):
     """The instance on SMOKE_BASE is not this run's fresh stack: touch nothing."""
+
+
+class Interrupted(BaseException):
+    """SIGINT or SIGTERM: stop, and exit as the shell would (128 + the signal)."""
+
+    def __init__(self, code: int):
+        super().__init__(code)
+        self.code = code
+
+
+def _on_signal(signum: int, frame: Any) -> None:
+    # One interrupt is enough: a second (Ctrl-C reaches the whole process group, and
+    # docker-smoke.sh passes the signal on as well) must not cut the summary short.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise Interrupted(128 + signum)
+
+
+def install_signal_handlers() -> None:
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
 
 
 # ── prepare ──────────────────────────────────────────────────────────────────
@@ -484,9 +506,10 @@ def area_research(run: Run) -> None:
 
 # ── logs ─────────────────────────────────────────────────────────────────────
 
-# A level marker in any case: Caddy's JSON `"level":"error"`, Postgres `FATAL:`/`PANIC:`, uvicorn
-# `ERROR:`, `error:` from a C++ or Go binary; any upper-case level word (Python's and Java's
-# formats); and any traceback. Not every lower-case "error" word: a message may say "no error".
+# Outside a Python log record: a level marker in any case (Caddy's JSON `"level":"error"`,
+# Postgres `FATAL:`/`PANIC:`, `error:` from a C++ or Go binary), any upper-case level word
+# (Java's format), and any traceback (a crash that never became a log record). Not every
+# lower-case "error" word: a message may say "no error".
 _ERROR_ANY_CASE = re.compile(
     r"traceback|\"level\"\s*:\s*\"(?:error|critical|fatal|panic)\"|\b(?:error|critical|fatal|panic)\b\s*:", re.I
 )
@@ -512,23 +535,64 @@ def parse_ts(text: str) -> datetime | None:
     return datetime.fromisoformat(f"{m.group(1)}.{frac}{zone}")
 
 
+# A Python log record's first line, in our format (log_setup.py: "%(asctime)s %(levelname)s
+# %(name)s %(message)s") or uvicorn's ("LEVEL:     message"). The record's level decides: a
+# handled fallback logged at WARNING with exc_info (summarize's "Summary generation failed",
+# "Doc type classification failed") is tolerated by design, and its traceback with it.
+_PY_RECORD = re.compile(
+    r"^(?:\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} (?P<level>DEBUG|INFO|WARNING|ERROR|CRITICAL) "
+    r"|(?P<uvicorn>DEBUG|INFO|WARNING|ERROR|CRITICAL):\s)"
+)
+_FAILING_LEVELS = frozenset({"ERROR", "CRITICAL"})
+# A record and its traceback are one write, so their lines carry the same time to within
+# milliseconds. A line from later is not part of the record: a crash's bare traceback printed
+# after a WARNING is judged on its own.
+_RECORD_SPAN = timedelta(seconds=1)
+
+
 def is_error_line(text: str) -> bool:
     return bool(_ERROR_ANY_CASE.search(text) or _ERROR_UPPER.search(text))
 
 
 def log_errors(logs: str, *, healthy_at: str = "") -> list[str]:
-    """The lines of `docker compose logs --timestamps` output that fail the run."""
+    """The lines of `docker compose logs --timestamps` output that fail the run.
+
+    A Python record fails on its level (ERROR or CRITICAL), and so do the lines written with
+    it (its traceback). Every other line fails on `is_error_line`."""
     healthy = parse_ts(healthy_at) if healthy_at else None
-    hits = []
+    hits: list[str] = []
+    # service -> (level, time) of its last Python record; level "allowed" for an allowed one
+    last: dict[str, tuple[str, datetime | None]] = {}
     for line in logs.splitlines():
-        if not is_error_line(line):
-            continue
         m = _COMPOSE_LINE.match(line)
-        if m and healthy and m.group("service").startswith("app-") and _TIKA_NOT_READY.search(m.group("msg")):
-            ts = parse_ts(m.group("ts"))
-            if ts is not None and ts < healthy:
-                continue
-        hits.append(line)
+        if not m:
+            if is_error_line(line):
+                hits.append(line)
+            continue
+        service, ts, msg = m.group("service"), parse_ts(m.group("ts")), m.group("msg")
+        record = _PY_RECORD.match(msg)
+        if record:
+            level = record.group("level") or record.group("uvicorn")
+            if (
+                level in _FAILING_LEVELS
+                and healthy
+                and ts is not None
+                and ts < healthy
+                and service.startswith("app-")
+                and _TIKA_NOT_READY.search(" " + msg)
+            ):
+                level = "allowed"
+            last[service] = (level, ts)
+            if level in _FAILING_LEVELS:
+                hits.append(line)
+            continue
+        level, at = last.get(service, ("", None))
+        if level and ts is not None and at is not None and ts - at <= _RECORD_SPAN:
+            if level in _FAILING_LEVELS and is_error_line(msg):
+                hits.append(line)
+            continue
+        if is_error_line(msg):
+            hits.append(line)
     return hits
 
 
@@ -608,6 +672,12 @@ def main(
     except Refused as e:
         check("startup", "this run's own fresh stack answers on the port", False, f"refusing: {e}")
         code = 2
+    except KeyboardInterrupt:
+        check("run", "ran to the end", False, "interrupted (SIGINT)")
+        code = 130
+    except Interrupted as e:
+        check("run", "ran to the end", False, f"interrupted (exit {e.code})")
+        code = e.code
     finally:
         line = json.dumps(summary(code))
         if summary_file is not None:
@@ -634,6 +704,7 @@ def run_from_env() -> int:
         logs_dir=pathlib.Path(env["SMOKE_LOGS"]) if env.get("SMOKE_LOGS") else None,
     )
     summary_file = env.get("SMOKE_SUMMARY_FILE")
+    install_signal_handlers()
     return main(run, summary_file=pathlib.Path(summary_file) if summary_file else None)
 
 

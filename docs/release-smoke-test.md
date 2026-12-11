@@ -83,9 +83,11 @@ Docker:
   shell, and the script's Python runs in a private venv, not the checkout's
   `.venv`. It checks ingest with OCR and headings, Search, Find All, citations,
   uploads and downloads, MCP with a search-tier key, Ask and Research, then
-  scans every service's logs (a Traceback, or an `ERROR`, `CRITICAL`, `FATAL`
-  or `PANIC` line, fails the run), and tears down only its own project. Every
-  check must PASS. The last line of its output is always `SUMMARY <json>`:
+  scans every service's logs (an `ERROR`, `CRITICAL`, `FATAL` or `PANIC` record
+  or line fails the run, and so does a traceback, unless it belongs to a
+  lower-level record such as a handled fallback logged at `WARNING`), and tears
+  down only its own project. Every check must PASS. `kill` or Ctrl-C stops it
+  at once and still tears down, exiting 143 or 130. The last line of its output is always `SUMMARY <json>`:
   every check's result, or, when the run failed before the checks ran, the
   stage that failed; the exit code agrees with it. On a failure the build, `up`
   and service logs stay in `data/smoke-watch/<project>/logs/`. `SMOKE_KEEP=1`

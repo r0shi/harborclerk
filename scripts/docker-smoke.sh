@@ -36,10 +36,92 @@
 # .venv. Teardown removes only this run's project.
 set -euo pipefail
 
+# Everything cleanup and final_summary read exists before the traps are set, and the
+# traps are set before anything that can fail (a non-git copy, mktemp), so every exit
+# runs cleanup and ends in a SUMMARY line.
+STAGE=setup
+ROOT= WORK= RUN_DIR= WATCH= STAGING= LOGS= PROJECT= BASE= CHILD=
+DC=(docker compose)
+
+# The summary docker_smoke.py wrote, or one naming the stage that failed before it ran. Its
+# "exit" is set to the script's own exit code ($1), which is what an interrupt decides: the
+# Python cannot tell a SIGINT the script passed on as SIGTERM from a real one.
+final_summary() {
+  if [ -n "$WORK" ] && [ -s "$WORK/summary.json" ]; then
+    printf 'SUMMARY %s\n' "$(sed -E '1s/"exit": -?[0-9]+/"exit": '"$1"'/' "$WORK/summary.json")"
+  else
+    printf 'SUMMARY {"passed": 0, "failed": 1, "exit": %d, "stage": "%s", "results": [{"area": "%s", "check": "stage completed", "ok": false, "note": "the run stopped in this stage"}]}\n' \
+      "$1" "$STAGE" "$STAGE"
+  fi
+}
+
+cleanup() {
+  local rc=$?
+  trap - EXIT
+  trap '' INT TERM  # let the teardown finish
+  if [ "$rc" -eq 0 ] && ! { [ -n "$WORK" ] && [ -s "$WORK/summary.json" ]; }; then rc=1; fi
+  if [ -n "${SMOKE_KEEP:-}" ] && [ -n "$WORK" ]; then
+    echo "== SMOKE_KEEP set: project $PROJECT left up on $BASE"
+    echo "   admin credentials (admin), env file and override: $WORK"
+    echo "   watch folder and logs: $RUN_DIR"
+    echo "   tear down with:"
+    echo "   $(printf '%q ' "${DC[@]}")down -v --remove-orphans --rmi local && rm -rf $(printf '%q' "$WORK") $(printf '%q' "$RUN_DIR")"
+  else
+    if [ -n "$WORK" ] && [ -f "$WORK/smoke.env" ] && ! "${DC[@]}" down -v --remove-orphans --rmi local >/dev/null 2>&1; then
+      echo "warning: teardown of $PROJECT failed; inspect with: docker compose ls -a"
+    fi
+    if [ -n "$RUN_DIR" ]; then
+      if [ "$rc" -ne 0 ] && [ -n "$(ls -A "$LOGS" 2>/dev/null)" ]; then
+        rm -rf "$WATCH" "$STAGING"
+        echo "== logs kept: $LOGS"
+      else
+        rm -rf "$RUN_DIR"
+      fi
+    fi
+  fi
+  echo "== smoke exit: $rc"
+  final_summary "$rc"
+  # Kept with SMOKE_KEEP: it holds the credentials and the files the printed teardown names.
+  if [ -z "${SMOKE_KEEP:-}" ] && [ -n "$WORK" ]; then rm -rf "$WORK"; fi
+  exit "$rc"
+}
+
+# Long commands run in the background and the script waits on them: bash runs a trap only
+# between commands, so a foreground `docker compose build` or the hour-long Python run would
+# hold off SIGTERM until it finished. `wait` returns at once on a signal; on_signal sends the
+# child SIGTERM (a background command starts with SIGINT ignored, so SIGINT would not reach
+# it), gives it 30 s to finish (the Python writes its summary), then exits 128 + the signal.
+run_child() {
+  "$@" &
+  CHILD=$!
+  local rc=0
+  wait "$CHILD" || rc=$?
+  CHILD=
+  return "$rc"
+}
+
+on_signal() {
+  trap '' INT TERM
+  if [ -n "$CHILD" ] && kill -0 "$CHILD" 2>/dev/null; then
+    kill -TERM "$CHILD" 2>/dev/null || true
+    local waited=0
+    while kill -0 "$CHILD" 2>/dev/null && [ "$waited" -lt 30 ]; do
+      sleep 1
+      waited=$((waited + 1))
+    done
+    kill -KILL "$CHILD" 2>/dev/null || true
+  fi
+  exit "$1"
+}
+
+trap cleanup EXIT
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+
 # Compose prefers the shell's environment to --env-file when it interpolates, so
 # an exported HARBOR_CLERK_MASTER_KEY or LLM_MODEL_FILE would reach the stack.
 # Unset every variable docker-compose.yml interpolates ($VAR or ${VAR}), and the
-# Compose variables that change what it starts. First, before this script sets its own.
+# Compose variables that change what it starts.
 for v in $(grep -oE '\$\{?[A-Za-z_][A-Za-z0-9_]*' "$(dirname "$0")/../docker-compose.yml" | tr -d '${' | sort -u) \
   COMPOSE_PROFILES COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_ENV_FILES; do
   unset "$v"
@@ -69,46 +151,6 @@ STAGE=preflight
 export COMPOSE_PARALLEL_LIMIT=1
 DC=(docker compose -p "$PROJECT" --env-file "$WORK/smoke.env" -f "$ROOT/docker-compose.yml" -f "$WORK/override.yml")
 
-# The summary docker_smoke.py wrote, or one naming the stage that failed before it ran.
-final_summary() {
-  if [ -s "$WORK/summary.json" ]; then
-    printf 'SUMMARY %s\n' "$(cat "$WORK/summary.json")"
-  else
-    printf 'SUMMARY {"passed": 0, "failed": 1, "exit": %d, "stage": "%s", "results": [{"area": "%s", "check": "stage completed", "ok": false, "note": "the run stopped in this stage"}]}\n' \
-      "$1" "$STAGE" "$STAGE"
-  fi
-}
-
-cleanup() {
-  local rc=$?
-  trap - EXIT
-  [ "$rc" -ne 0 ] || [ -s "$WORK/summary.json" ] || rc=1
-  if [ -n "${SMOKE_KEEP:-}" ]; then
-    echo "== SMOKE_KEEP set: project $PROJECT left up on $BASE"
-    echo "   admin credentials (admin), env file and override: $WORK"
-    echo "   watch folder and logs: $RUN_DIR"
-    echo "   tear down with:"
-    echo "   $(printf '%q ' "${DC[@]}")down -v --remove-orphans --rmi local && rm -rf $(printf '%q' "$WORK") $(printf '%q' "$RUN_DIR")"
-  else
-    if [ -f "$WORK/smoke.env" ] && ! "${DC[@]}" down -v --remove-orphans --rmi local >/dev/null 2>&1; then
-      echo "warning: teardown of $PROJECT failed; inspect with: docker compose ls -a"
-    fi
-    if [ "$rc" -ne 0 ] && [ -n "$(ls -A "$LOGS" 2>/dev/null)" ]; then
-      rm -rf "$WATCH" "$STAGING"
-      echo "== logs kept: $LOGS"
-    else
-      rm -rf "$RUN_DIR"
-    fi
-  fi
-  echo "== smoke exit: $rc"
-  final_summary "$rc"
-  rm -rf "$WORK"
-  exit "$rc"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
 # curl exits 7 when nothing accepts the connection; anything else means the port is in use.
 port_free() {
   local rc=0
@@ -123,9 +165,9 @@ mkdir -p "$WATCH" "$STAGING" "$LOGS"
 STAGE=prepare
 export UV_PROJECT_ENVIRONMENT="$WORK/venv"
 # Sync before SSL_CERT_FILE is set: uv honours it, and Caddy's CA alone cannot verify PyPI.
-uv sync --frozen --python 3.12 --extra test -q
+run_child uv sync --frozen --python 3.12 --extra test -q
 # A fresh secret, master key and LLM_MODEL_FILE in $WORK/smoke.env, and the admin in $WORK/admin.
-uv run --no-sync python -m scripts.docker_smoke prepare "$ROOT/.env.example" "$WORK" "$MODEL"
+run_child uv run --no-sync python -m scripts.docker_smoke prepare "$ROOT/.env.example" "$WORK" "$MODEL"
 
 cat >"$WORK/override.yml" <<YAML
 services:
@@ -165,7 +207,7 @@ YAML
 # can fill the VM disk. Build one service at a time; the rest hit the cache.
 STAGE=build
 for svc in app watcher worker-io worker-cpu worker-llm embedder reranker; do
-  if ! "${DC[@]}" build "$svc" >>"$LOGS/build.log" 2>&1; then
+  if ! run_child "${DC[@]}" build "$svc" >>"$LOGS/build.log" 2>&1; then
     echo "BUILD FAILED ($svc)"; tail -30 "$LOGS/build.log"; exit 1
   fi
   echo "   built $svc"
@@ -174,7 +216,7 @@ done
 # Checked again: the build takes long enough for another stack to take the port.
 STAGE=up
 port_free || { echo "refusing: something started listening on port $PORT during the build"; exit 1; }
-if ! "${DC[@]}" up -d >>"$LOGS/up.log" 2>&1; then
+if ! run_child "${DC[@]}" up -d >>"$LOGS/up.log" 2>&1; then
   echo "up failed:"; tail -30 "$LOGS/up.log"; "${DC[@]}" ps || true
   "${DC[@]}" logs --no-color --timestamps >"$LOGS/compose.log" 2>&1 || true
   exit 1
@@ -191,7 +233,7 @@ deadline=$((SECONDS + 600))
 while [ "$SECONDS" -lt "$deadline" ]; do
   health=$(curl -sk --max-time 10 "$BASE/api/system/health" 2>/dev/null || true)
   case "$health" in *'"status":"healthy"'*) break ;; esac
-  sleep 10
+  run_child sleep 10
 done
 case "$health" in
   *'"status":"healthy"'*) ;;
@@ -216,7 +258,7 @@ STAGE=ca
 # docker_smoke.py runs the checks, then scans every service's log, and writes the summary.
 STAGE=run
 rc=0
-SMOKE_BASE=$BASE SMOKE_BUILD=$BUILD_TAG SMOKE_CREDS="$WORK/admin" SMOKE_MODEL=$MODEL \
+run_child env SMOKE_BASE="$BASE" SMOKE_BUILD="$BUILD_TAG" SMOKE_CREDS="$WORK/admin" SMOKE_MODEL="$MODEL" \
   SMOKE_WATCH="$WATCH" SMOKE_STAGING="$STAGING" SMOKE_LOGS="$LOGS" SMOKE_HEALTHY_AT="$HEALTHY_AT" \
   SMOKE_COMPOSE="$(printf '%s\n' "${DC[@]}")" SMOKE_SUMMARY_FILE="$WORK/summary.json" \
   SSL_CERT_FILE="$WORK/caddy-root.crt" uv run --no-sync python -m scripts.docker_smoke run || rc=$?
