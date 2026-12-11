@@ -805,6 +805,26 @@ def test_area_logs_failing_to_read_is_one_fail_and_nothing_else(tmp_path):
     assert "no such project" in smoke.results[0]["note"]
 
 
+@pytest.mark.parametrize(
+    ("res", "ok"),
+    [
+        ({"hits": [{"doc_title": "lease-agreement", "citation": "lease-agreement.pdf, p. 1"}]}, True),
+        # The lease is named in the payload, but no hit is the lease.
+        ({"hits": [{"doc_title": "meeting-minutes", "citation": "m"}], "discriminator_hint": "lease-agreement"}, False),
+        ({"hits": [{"doc_title": "lease-agreement", "citation": None}]}, False),
+        ({"hits": []}, False),
+    ],
+)
+def test_mcp_search_check_needs_a_cited_hit_of_the_lease(monkeypatch, res, ok):
+    monkeypatch.setattr(smoke.McpSession, "bearer", classmethod(lambda cls, b, k: _FakeMcp(SEARCH_TIER_TOOLS)))
+    monkeypatch.setattr(smoke, "tool_json", lambda r: res)
+    run = _run(_KeyHC())
+    run.gt = {"queries": {"known_answer": {"query": "q"}}}
+    with redirect_stdout(io.StringIO()):
+        smoke.area_mcp(run)
+    assert next(r for r in smoke.results if r["check"] == "kb_search returns cited hits")["ok"] is ok
+
+
 # ── the client's research stream ─────────────────────────────────────────────
 
 

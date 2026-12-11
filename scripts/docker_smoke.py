@@ -404,11 +404,13 @@ def area_mcp(run: Run) -> None:
         res = tool_json(mcp.call_tool("kb_search", {"query": q["known_answer"]["query"]}))
         blob = json.dumps(res)
         hits = (res.get("hits") or []) if isinstance(res, dict) else []
+        # A hit of the lease itself, not the name anywhere in the payload (a hint or note can carry it).
+        lease_hits = [h for h in hits if "lease-agreement" in f"{h.get('doc_title')} {h.get('citation')}"]
         check(
             "mcp",
             "kb_search returns cited hits",
-            "lease-agreement" in blob and bool(hits) and all(h.get("citation") for h in hits),
-            f"{len(hits)} hits, {len(blob)} bytes",
+            bool(lease_hits) and all(h.get("citation") for h in hits),
+            f"{len(hits)} hits, {len(lease_hits)} of the lease, {len(blob)} bytes",
         )
         check("mcp", "no absolute path in the MCP payload", "/data/watch" not in blob)
     finally:
