@@ -48,6 +48,15 @@ def safe_object_name(name: str | None, fallback: str = "file") -> str:
     return "_" + base if base.startswith(PARTIAL_PREFIX) else base
 
 
+class StorageKeyRefused(FileNotFoundError, ValueError):
+    """A key `FilesystemBackend._path` refuses: it names no object (#853).
+
+    A FileNotFoundError, as a missing object is, so a stage that reads it fails
+    "unreadable" (`document_failure`), and a ValueError for the callers that
+    catch the refusal as one.
+    """
+
+
 class StorageResponse:
     """Wrapper providing a consistent interface for retrieved objects."""
 
@@ -201,7 +210,8 @@ class FilesystemBackend(StorageBackend):
         segment, so neither can be absolute. A bucket may have several segments
         (``MINIO_BUCKET=harbor/originals`` is a nested directory, as it always
         was). The normalised path must then lie under the bucket directory.
-        Raises ValueError otherwise.
+        Raises `StorageKeyRefused` (a FileNotFoundError and a ValueError) for a
+        refused key, ValueError for a refused bucket.
 
         Lexical, not resolved: a symlink inside the bucket is followed, as it
         always was, so a subdirectory moved to another volume and linked back
@@ -211,12 +221,12 @@ class FilesystemBackend(StorageBackend):
         if not is_safe_key(bucket):
             raise ValueError(f"storage bucket has an empty, '.' or '..' segment: {bucket!r}")
         if not is_safe_key(key):
-            raise ValueError(f"storage key has an empty, '.' or '..' segment: {key!r}")
+            raise StorageKeyRefused(f"storage key has an empty, '.' or '..' segment: {key!r}")
         root = self._base / bucket
         path = root / key
         normalised, normal_root = os.path.normpath(path), os.path.normpath(root)
         if normalised == normal_root or not Path(normalised).is_relative_to(normal_root):
-            raise ValueError(f"storage key lies outside its bucket: {key!r}")
+            raise StorageKeyRefused(f"storage key lies outside its bucket: {key!r}")
         return path
 
     def put_object(

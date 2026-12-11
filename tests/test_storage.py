@@ -521,3 +521,25 @@ def test_safe_object_name(name, expected):
     from harbor_clerk.storage import safe_object_name
 
     assert safe_object_name(name) == expected
+
+
+def test_a_refused_key_is_a_missing_object(fs_backend):
+    """A refused key names no object: FileNotFoundError, as a missing file is, so a stage reading a
+    legacy row fails "unreadable"; still a ValueError for the callers that catch the refusal."""
+    from harbor_clerk.document_failure import FailureFamily, explain_failure
+    from harbor_clerk.error_text import describe_error
+    from harbor_clerk.storage import StorageKeyRefused
+
+    fs_backend.ensure_bucket("b")
+    for key in ("originals/doc/..", "a//b"):
+        with pytest.raises(FileNotFoundError) as caught:
+            fs_backend.get_object("b", key)
+        assert isinstance(caught.value, StorageKeyRefused) and isinstance(caught.value, ValueError)
+        assert explain_failure(describe_error(caught.value)).family == FailureFamily.unreadable
+
+
+def test_a_refused_bucket_is_not_a_missing_object(fs_backend):
+    """A bad bucket is a configuration error, not a missing object."""
+    with pytest.raises(ValueError) as caught:
+        fs_backend.get_object("..", "a.pdf")
+    assert not isinstance(caught.value, FileNotFoundError)

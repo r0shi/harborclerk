@@ -98,7 +98,7 @@ _RULES: tuple[tuple[re.Pattern[str], FailureExplanation], ...] = tuple(
             ),
         ),
         (
-            r"\b(FileNotFoundError|PermissionError|IsADirectoryError|NotADirectoryError)\b",
+            r"\b(FileNotFoundError|StorageKeyRefused|PermissionError|IsADirectoryError|NotADirectoryError)\b",
             0,
             FailureExplanation(
                 FailureFamily.unreadable,
