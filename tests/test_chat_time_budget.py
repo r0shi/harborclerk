@@ -991,6 +991,46 @@ async def test_a_reset_after_a_forced_thought_cut_by_the_context_gives_only_that
     assert text == "_The model was still reasoning when its context ran out; what it had:_\n\nThe contract seems to"
 
 
+@pytest.mark.asyncio
+async def test_a_reset_while_the_forced_answer_is_still_reasoning_shows_no_thinking(
+    db_session, admin_user, chat_session_factory, monkeypatch
+):
+    """The forced answer streams reasoning only, then the server resets with no finish chunk: as in the loop, its
+    thinking is not shown as an answer (the note would call it "the answer above") and the note stands alone,
+    saying the connection was lost before any of the answer arrived."""
+    conv = await _conversation(db_session, admin_user)
+    clock = _Clock()
+
+    def advance(n):
+        if n == 0:
+            clock.now = 301.0  # the deadline passes while the tool call streams: the answer will be forced
+
+    def reset_mid_thought(n, i):
+        if n == 1 and i == 1:
+            raise httpx.ReadError("Connection reset by peer")
+
+    client, _ = _mock_client(
+        [
+            [_tool_call_chunk(), "data: [DONE]"],
+            [
+                _chunk(reasoning_content="Let me think: "),
+                _chunk(reasoning_content="the user wants"),
+                _chunk(reasoning_content=" never sent"),
+                "data: [DONE]",
+            ],
+        ],
+        on_send=advance,
+        on_line=reset_mid_thought,
+    )
+    text, done, _ = await _drive(conv.conversation_id, admin_user, client, clock, monkeypatch, budget=300.0)
+    assert done["stop_reason"] == "time_budget"
+    assert "Let me think" not in text and "the user wants" not in text
+    assert text.startswith("_The model server failed while the answer was being written (reset the connection)")
+    assert "before any of the answer arrived" in text and "the answer above" not in text
+    stored = await _assistant_messages(db_session, conv.conversation_id)
+    assert stored[-1].content == text
+
+
 # ── #742: the forced final answer, when the model thinks, and when it produces nothing ──
 
 

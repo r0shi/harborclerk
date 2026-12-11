@@ -1638,7 +1638,13 @@ async def chat_stream(
                         )
                 if not retry_shorter:
                     break
-            if not assistant_content.strip() and reasoning_buffer.strip():
+            # Lost while the model was still reasoning (#758): the server had begun to answer, so the turn ends as
+            # the loop's does, with the note alone ("before any of the answer arrived"). Its thinking is not shown,
+            # as an answer or as a thought: the note would call it "the answer above".
+            lost_while_reasoning = (
+                forced_failure is not None and not assistant_content.strip() and bool(reasoning_buffer.strip())
+            )
+            if not assistant_content.strip() and reasoning_buffer.strip() and not lost_while_reasoning:
                 # gpt-oss routes its whole answer through the reasoning channel even when asked not to think, and a
                 # model that thinks regardless has only that channel to show for its time (research.py's streaming
                 # path does the same). What it wrote there is shown: saying the model wrote nothing would be false.
@@ -1664,7 +1670,7 @@ async def chat_stream(
                     assistant_content = reasoning_buffer.strip()
                 yield f"data: {json.dumps({'type': 'token', 'content': assistant_content})}\n\n"
             produced_nothing = not assistant_content.strip()
-            if forced_failure is not None and not produced_nothing:
+            if forced_failure is not None and (not produced_nothing or lost_while_reasoning):
                 # The forced answer was cut by the server part-way: the same note as a cut in the loop (#758).
                 lost_mid_answer = forced_failure
             if streamed_prefix:
