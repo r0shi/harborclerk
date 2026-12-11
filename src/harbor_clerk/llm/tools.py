@@ -949,7 +949,8 @@ def _coerce_raw(metadata, arguments: dict) -> tuple[dict, dict[str, str]]:
     """The model's arguments with each one the MCP tool also takes, under the same name, validated by that field's
     type: a number sent as a string ("3") becomes 3, as FastMCP coerces it for an MCP caller, before a mapper
     computes with it. A value the type refuses is left as sent (a mapper may accept it on purpose, such as research's
-    comma-separated ``queries``) and its problem is returned for the case the mapper then fails on it."""
+    comma-separated ``queries``) and its problem is returned for the case the mapper then fails on it. A null the
+    field does not take is dropped, so the default applies."""
     if metadata is None:
         return arguments, {}
     fields = metadata.arg_model.model_fields
@@ -961,6 +962,11 @@ def _coerce_raw(metadata, arguments: dict) -> tuple[dict, dict[str, str]]:
         try:
             coerced[key] = _field_adapter(metadata.arg_model, key).validate_python(value)
         except ValidationError as exc:
+            if value is None:
+                # An explicit null for an argument that takes none (small models send them for optional ones):
+                # left out, so the mapper's or the tool's default applies, as it did before validation.
+                del coerced[key]
+                continue
             problems[key] = _validation_problem(exc).removeprefix("arguments: ")
     return coerced, problems
 

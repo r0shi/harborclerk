@@ -880,3 +880,46 @@ async def test_the_cli_shows_a_bad_doc_ids_error_as_the_error(as_json, capsys):
         assert json.loads(out) == {"error": "doc_ids is not a valid id: 'nope'"}
     else:
         assert out.strip() == "error: doc_ids is not a valid id: 'nope'"
+
+
+@pytest.mark.parametrize(
+    ("tool", "function", "arguments", "expected"),
+    [
+        pytest.param(
+            "read_passages",
+            "kb_read_passages",
+            {"chunk_ids": ["c"], "include_context": None},
+            {"include_context": False},
+            id="read-include-context",
+        ),
+        pytest.param("expand_context", "kb_expand_context", {"chunk_id": "c", "n": None}, {"n": 2}, id="expand-n"),
+        pytest.param(
+            "search_documents", "kb_search", {"query": "x", "doc_id": None}, {"doc_id": None}, id="nullable-kept"
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_explicit_null_for_an_optional_argument_takes_the_default(
+    monkeypatch, tool, function, arguments, expected
+):
+    """Small models send ``null`` for optional arguments. ``include_context: null`` worked on main (the tool read it
+    as false); a null the field does not take is left out, so the default applies, and a nullable one is kept."""
+    from harbor_clerk.llm.tools import execute_tool
+
+    seen = []
+
+    async def recording(**kwargs):
+        seen.append(kwargs)
+        return "{}"
+
+    monkeypatch.setattr(f"harbor_clerk.mcp_server.{function}", recording)
+    assert await execute_tool(tool, arguments, uuid.uuid4()) == "{}"
+    assert seen and {k: seen[0][k] for k in expected} == expected
+
+
+@pytest.mark.asyncio
+async def test_a_null_required_argument_is_named_as_missing():
+    from harbor_clerk.llm.tools import execute_tool
+
+    result = json.loads(await execute_tool("search_documents", {"query": None}, uuid.uuid4()))["error"]
+    assert result == "Invalid arguments for search_documents: missing query"
