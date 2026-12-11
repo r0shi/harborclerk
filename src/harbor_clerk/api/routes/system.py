@@ -1217,6 +1217,26 @@ async def recompute_topics_endpoint(
     return {"status": "started", "message": "Topic computation running in background. Check /stats/topics for results."}
 
 
+async def _lock_documents_with_active_jobs(session: AsyncSession) -> list[uuid.UUID]:
+    """Lock (FOR NO KEY UPDATE), in doc_id order, every active document with a queued or running job of its generation."""
+    active_job = (
+        select(IngestionJob.job_id)
+        .where(
+            IngestionJob.doc_id == Document.doc_id,
+            IngestionJob.status.in_([JobStatus.queued, JobStatus.running]),
+            IngestionJob.pipeline_seq == Document.pipeline_seq,
+        )
+        .exists()
+    )
+    result = await session.execute(
+        select(Document.doc_id)
+        .where(Document.status == "active", active_job)
+        .order_by(Document.doc_id)
+        .with_for_update(key_share=True)
+    )
+    return list(result.scalars().all())
+
+
 @router.post("/system/clear-queue")
 async def clear_queue(
     admin: Principal = Depends(require_admin),
@@ -1229,28 +1249,17 @@ async def clear_queue(
     """
     # Lock the affected documents first, in a fixed order, before any job row
     # (worker.pipeline.DOC_BEFORE_JOB_LOCK_ORDER): the job updates below
-    # autoflush before the documents are written.
-    active_job = (
-        select(IngestionJob.job_id)
-        .where(
-            IngestionJob.doc_id == Document.doc_id,
-            IngestionJob.status.in_([JobStatus.queued, JobStatus.running]),
-            IngestionJob.pipeline_seq == Document.pipeline_seq,
-        )
-        .exists()
-    )
-    await session.execute(
-        select(Document.doc_id)
-        .where(Document.status == "active", active_job)
-        .order_by(Document.doc_id)
-        .with_for_update()
-    )
+    # autoflush before the documents are written. Only the locked documents'
+    # jobs are cancelled: a job queued after the lock (an advance enqueuing the
+    # next stage) belongs to a document this transaction does not hold.
+    locked_doc_ids = await _lock_documents_with_active_jobs(session)
 
     # Cancel all queued/running jobs
     result = await session.execute(
         select(IngestionJob)
         .join(Document, Document.doc_id == IngestionJob.doc_id)
         .where(
+            IngestionJob.doc_id.in_(locked_doc_ids),
             Document.status == "active",
             IngestionJob.status.in_([JobStatus.queued, JobStatus.running]),
             IngestionJob.pipeline_seq == Document.pipeline_seq,

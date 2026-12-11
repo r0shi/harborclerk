@@ -912,7 +912,7 @@ def _mark_stage_done(
         # given-up check below and its done commit see no sibling commit in between (#865).
         doc_query = select(Document).where(Document.doc_id == doc_id)
         if stage not in _BACKGROUND_STAGES:
-            doc_query = doc_query.with_for_update()
+            doc_query = doc_query.with_for_update(key_share=True)
         doc = session.execute(doc_query).scalar_one_or_none()
         if doc is None:
             logger.warning(
@@ -1112,7 +1112,9 @@ def cancel_doc_jobs(doc_id: uuid.UUID) -> int:
     filename = None
     try:
         # The document row before any job row (DOC_BEFORE_JOB_LOCK_ORDER).
-        doc = session.execute(select(Document).where(Document.doc_id == doc_id).with_for_update()).scalar_one_or_none()
+        doc = session.execute(
+            select(Document).where(Document.doc_id == doc_id).with_for_update(key_share=True)
+        ).scalar_one_or_none()
         jobs = (
             session.execute(
                 select(IngestionJob).where(

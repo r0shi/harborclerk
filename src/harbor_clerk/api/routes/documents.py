@@ -1,5 +1,6 @@
 """Document CRUD endpoints."""
 
+import asyncio
 import logging
 import posixpath
 import uuid
@@ -1116,7 +1117,8 @@ async def cancel_processing(
 
     from harbor_clerk.worker.pipeline import cancel_doc_jobs
 
-    total_cancelled = cancel_doc_jobs(doc_id)
+    # Off the event loop: cancel_doc_jobs waits for the document row lock (#865).
+    total_cancelled = await asyncio.to_thread(cancel_doc_jobs, doc_id)
 
     await log_audit(
         session,

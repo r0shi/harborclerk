@@ -549,7 +549,9 @@ def _record_embed_unavailable_job(
         # The document row before the job row (pipeline.DOC_BEFORE_JOB_LOCK_ORDER): a
         # sibling's _mark_stage_done holds it across its given-up check, so a give-up
         # landing in between waits for that commit and then writes `error` over it (#865).
-        doc = session.execute(select(Document).where(Document.doc_id == doc_id).with_for_update()).scalar_one_or_none()
+        doc = session.execute(
+            select(Document).where(Document.doc_id == doc_id).with_for_update(key_share=True)
+        ).scalar_one_or_none()
         job = session.execute(
             select(IngestionJob)
             .where(
@@ -810,7 +812,7 @@ def _record_job_failure(
         # A background stage never writes the document, so it takes no document lock.
         doc_query = select(Document).where(Document.doc_id == doc_id)
         if stage not in _BACKGROUND_STAGES:
-            doc_query = doc_query.with_for_update()
+            doc_query = doc_query.with_for_update(key_share=True)
         doc = session.execute(doc_query).scalar_one_or_none()
         job = session.execute(
             select(IngestionJob).where(
