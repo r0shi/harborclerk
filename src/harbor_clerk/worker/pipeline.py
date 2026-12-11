@@ -6,7 +6,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from harbor_clerk.db_sync import get_sync_session
@@ -816,26 +816,37 @@ def advance_pipeline(doc_id: uuid.UUID) -> None:
         session.close()
 
 
+def _given_up_parallel_job(session, doc_id: uuid.UUID, seq: int, *, besides: JobStage) -> IngestionJob | None:
+    """A parallel stage of generation ``seq``, other than ``besides``, that gave up (``stage_gave_up``)."""
+    rows = session.execute(
+        select(IngestionJob).where(
+            IngestionJob.doc_id == doc_id,
+            IngestionJob.pipeline_seq == seq,
+            IngestionJob.stage.in_(_PARALLEL_STAGES - {besides}),
+            IngestionJob.status == JobStatus.error,
+        )
+    ).scalars()
+    return next((j for j in rows if stage_gave_up(j)), None)
+
+
 def _keep_given_up_document_failed(session, doc: Document, seq: int, given_up: IngestionJob, filename: str) -> None:
     """Put ``doc`` back to ``error`` for a stage that gave up, and announce it (#865).
 
-    The sibling stage whose finish ran this advance has just written its own
-    done status over the failure. Guarded on ``pipeline_seq``: a reprocess
-    committed since the document was read owns the row, and its run must not
-    be painted ``error``. A document that already shows the failure is left
-    alone, and nothing is published.
+    A sibling's ``_mark_stage_done`` already keeps the failure in its own
+    commit; this is the backstop for any other writer of ``pipeline_status``.
+    The give-up reason wins over older, unrelated error text. Guarded on
+    ``pipeline_seq``: a reprocess committed since the document was read owns
+    the row, and its run must not be painted ``error``. A document that
+    already shows this failure is left alone, and nothing is published.
     """
     restored = session.execute(
         update(Document)
         .where(
             Document.doc_id == doc.doc_id,
             Document.pipeline_seq == seq,
-            (Document.pipeline_status != PipelineStatus.error) | Document.error.is_(None),
+            (Document.pipeline_status != PipelineStatus.error) | Document.error.is_distinct_from(given_up.error),
         )
-        .values(
-            pipeline_status=PipelineStatus.error,
-            error=func.coalesce(Document.error, given_up.error),
-        )
+        .values(pipeline_status=PipelineStatus.error, error=given_up.error)
         .execution_options(synchronize_session=False)
     ).rowcount
     session.commit()
@@ -883,6 +894,7 @@ def _mark_stage_done(
 
     session = get_sync_session()
     filename = ""
+    kept_failed: tuple[str, str | None] | None = None  # (stage, error) of a sibling that gave up
     try:
         doc = session.execute(select(Document).where(Document.doc_id == doc_id)).scalar_one_or_none()
         if doc is None:
@@ -968,7 +980,18 @@ def _mark_stage_done(
         # pipeline_status = summarized; a summarize-after-finalize finish
         # would regress it from ready back to summarized. Either is wrong.
         if stage not in _BACKGROUND_STAGES:
-            doc.pipeline_status = done_status
+            # A parallel sibling that gave up keeps the document failed in this
+            # same commit: written as done here and restored only by the
+            # advance's later transaction, a crash in between left it
+            # `entities_done` with nothing in flight, which reprocess-failed and
+            # the reaper never pick up (#865).
+            given_up = _given_up_parallel_job(session, doc_id, current_seq, besides=stage)
+            if given_up is not None:
+                doc.pipeline_status = PipelineStatus.error
+                doc.error = given_up.error
+                kept_failed = (given_up.stage.value, given_up.error)
+            else:
+                doc.pipeline_status = done_status
         filename = _doc_filename(doc, session)
 
         session.commit()
@@ -976,6 +999,8 @@ def _mark_stage_done(
         session.close()
 
     publish_job_event(doc_id, stage.value, "done", filename=filename, **extra_event_fields)
+    if kept_failed is not None:
+        publish_job_event(doc_id, kept_failed[0], "error", error=kept_failed[1], filename=filename)
     logger.info("Stage %s done for doc %s", stage.value, doc_id)
 
     # Advance to next stage (unless this was finalize)

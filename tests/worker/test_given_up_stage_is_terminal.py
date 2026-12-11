@@ -255,3 +255,50 @@ async def test_a_reprocess_runs_a_given_up_embed_again(db_session, monkeypatch):
     embed = jobs[JobStage.embed]
     assert (embed.status, embed.pipeline_seq, embed.error, embed.metrics) == (JobStatus.queued, 1, None, {})
     assert doc.pipeline_status != PipelineStatus.error
+
+
+@pytest.mark.asyncio
+async def test_the_siblings_done_commit_itself_keeps_the_document_failed(db_session, monkeypatch):
+    """No crash window: with the advance never running (the worker died right after the done
+    commit), the document is still `error` with the give-up reason, where reprocess-failed finds it."""
+    doc_id = await _doc_in_fan_out(
+        db_session,
+        "crash-window",
+        embed_status=JobStatus.error,
+        embed_metrics=_given_up_metrics(),
+        embed_error=GAVE_UP,
+        doc_status=PipelineStatus.error,
+        doc_error=GAVE_UP,
+    )
+    monkeypatch.setattr("harbor_clerk.worker.pipeline.advance_pipeline", lambda _doc_id: None)
+
+    mark_stage_done(doc_id, JobStage.entities)
+
+    jobs, doc = _jobs(doc_id)
+    assert jobs[JobStage.entities].status == JobStatus.done
+    assert (doc.pipeline_status, doc.error) == (PipelineStatus.error, GAVE_UP)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["mark_stage_done", "advance_pipeline"])
+async def test_the_give_up_reason_wins_over_older_error_text(db_session, path):
+    from harbor_clerk.worker import pipeline
+
+    doc_id = await _doc_in_fan_out(
+        db_session,
+        f"older-error-{path}",
+        embed_status=JobStatus.error,
+        embed_metrics=_given_up_metrics(),
+        embed_error=GAVE_UP,
+        entities=(JobStatus.running, None) if path == "mark_stage_done" else (JobStatus.done, None),
+        doc_status=PipelineStatus.entities_done,
+        doc_error="EntitiesError: an older, unrelated failure",
+    )
+
+    if path == "mark_stage_done":
+        mark_stage_done(doc_id, JobStage.entities)
+    else:
+        pipeline.advance_pipeline(doc_id)
+
+    _jobs_, doc = _jobs(doc_id)
+    assert (doc.pipeline_status, doc.error) == (PipelineStatus.error, GAVE_UP)
