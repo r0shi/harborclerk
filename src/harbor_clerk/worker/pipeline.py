@@ -174,6 +174,15 @@ EMBED_RETRY_STATE_KEYS = (
 )
 
 
+def stage_gave_up(job: IngestionJob) -> bool:
+    """Whether ``job`` failed for good after spending its retry budget (``retry_exhausted``).
+
+    Distinct from an ordinary failure and from a cancel: the stage was retried
+    on its own schedule and stopped, so nothing but a reprocess runs it again.
+    """
+    return job.status == JobStatus.error and bool((job.metrics or {}).get("retry_exhausted"))
+
+
 def without_embed_retry_state(metrics: dict | None) -> dict:
     """``metrics`` minus everything retry-later recorded on an embed row (for a finished embed)."""
     cleaned = dict(metrics or {})
@@ -725,9 +734,18 @@ def advance_pipeline(doc_id: uuid.UUID) -> None:
             return
 
         # --- Phase 2: Fan-out (entities + embed) + background (summarize) ---
+        # A parallel stage that gave up (its retry budget spent, #862) is
+        # terminal until a human reprocesses, which bumps pipeline_seq (#865).
+        # Re-enqueueing it when its sibling finished wiped the give-up record and
+        # started the budget over. Its document stays failed: the sibling's
+        # mark_stage_done has just written its own done status over the error.
+        given_up = [j for j in all_jobs if j.stage in _PARALLEL_STAGES and stage_gave_up(j)]
+        if given_up and (doc.pipeline_status != PipelineStatus.error or not doc.error):
+            doc.pipeline_status = PipelineStatus.error
+            doc.error = doc.error or given_up[0].error
         to_enqueue: list[JobStage] = []
         for stage in _PARALLEL_STAGES:
-            if stage in completed or stage in in_flight:
+            if stage in completed or stage in in_flight or any(j.stage == stage for j in given_up):
                 continue
             # Skip entities if spaCy NER unavailable
             if stage == JobStage.entities and not _is_ner_available():
