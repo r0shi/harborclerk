@@ -1,4 +1,4 @@
-"""#618: a change of `documents.status` into `deleted` or `removed` moves `updated_at`; a restore does not.
+"""#618: a change of `documents.status` into `deleted` moves `updated_at`; a hide (`removed`) or a restore does not.
 
 The watcher and mail lifecycle paths are covered beside their own tests
 (`tests/watcher/test_events.py`, `tests/mail/test_document_lifecycle.py`).
@@ -136,6 +136,17 @@ async def test_a_restore_keeps_updated_at(db_session, hidden):
     assert (after.status, after.updated_at) == ("active", LONG_AGO)
 
 
+async def test_a_hide_keeps_updated_at(db_session):
+    """active to removed: a hidden row is reaped by WatchedFile.removed_at, not updated_at, and a hide
+    that moved it would re-date the document for good when the file came back."""
+    doc = await _stored_document(db_session)
+    doc = await _reloaded(db_session, doc.doc_id)
+    doc.status = "removed"
+    await db_session.commit()
+    after = await _reloaded(db_session, doc.doc_id)
+    assert (after.status, after.updated_at) == ("removed", LONG_AGO)
+
+
 async def test_a_delete_then_a_restore_within_one_flush_is_a_restore(db_session):
     """removed, then deleted, then active before a flush: net, a hidden row came back, which
     leaves updated_at; the bump the delete took is undone."""
@@ -161,9 +172,9 @@ async def test_deleting_a_hidden_document_moves_updated_at(db_session):
 async def test_a_change_after_a_round_trip_still_moves_updated_at(db_session):
     doc = await _stored_document(db_session)
     doc = await _reloaded(db_session, doc.doc_id)
-    doc.status = "deleted"
-    doc.status = "active"
     doc.status = "removed"
+    doc.status = "active"
+    doc.status = "deleted"
     await db_session.commit()
     after = await _reloaded(db_session, doc.doc_id)
-    assert (after.status, after.updated_at > LONG_AGO) == ("removed", True)
+    assert (after.status, after.updated_at > LONG_AGO) == ("deleted", True)

@@ -60,7 +60,7 @@ Compose stores originals on the filesystem backend (`originals` volume), mounted
 
 - The `documents` model is **flat**. There is no version table; reprocessing
   updates the row in place. Same SHA on a known path is a no-op; a changed SHA
-  reprocesses. A change of `status` into `deleted`/`removed` moves `updated_at`, a restore does not (a `@validates` hook, #618; the purge reads it as the delete time); a bulk or raw-SQL `status` write must set it itself, and nothing may move a non-active row's `updated_at` backwards.
+  reprocesses. A change of `status` into `deleted` moves `updated_at`, a hide (`removed`, reaped by `WatchedFile.removed_at`) or a restore does not (a `@validates` hook, #618; the purge reads it as the delete time); a bulk or raw-SQL `status` write must set it itself, and nothing may move a non-active row's `updated_at` backwards.
 - `chunks.embedding` is `vector(768)` (Granite-R2). `schema_metadata` records
   the embedding model and dimension, and startup refuses a mismatch — changing
   the model requires a migration, not just a config edit.

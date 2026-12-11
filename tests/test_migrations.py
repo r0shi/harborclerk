@@ -991,9 +991,10 @@ def test_0011_fails_fast_when_chunks_is_held(alembic_cfg, sync_engine):
     assert _fts_expressions(sync_engine) == SEARCH_FOLD_EXPRESSIONS
 
 
-def test_0012_restarts_the_purge_clock_of_deleted_and_removed_documents(alembic_cfg, sync_engine):
+def test_0012_restarts_the_purge_clock_of_deleted_documents_only(alembic_cfg, sync_engine):
     """#618: a row deleted before the upgrade carries an old updated_at; the first purge run after
-    the upgrade must not hard-delete it at once. Active rows keep theirs."""
+    the upgrade must not hard-delete it at once. Active and removed rows keep theirs (a removed row is
+    reaped by WatchedFile.removed_at, not updated_at)."""
     import uuid
 
     command.upgrade(alembic_cfg, "head")
@@ -1020,7 +1021,7 @@ def test_0012_restarts_the_purge_clock_of_deleted_and_removed_documents(alembic_
                     {"ids": list(ids.values())},
                 ).all()
             )
-        assert rows == {"deleted": True, "removed": True, "active": False}
+        assert rows == {"deleted": True, "removed": False, "active": False}
     finally:
         command.upgrade(alembic_cfg, "head")
         with sync_engine.begin() as conn:

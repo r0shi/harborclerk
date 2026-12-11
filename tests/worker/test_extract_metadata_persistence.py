@@ -532,8 +532,8 @@ async def test_legacy_eml_backfill_leaves_updated_at_of_a_row_deleted_during_ext
     db_session, tmp_path: Path, hidden
 ):
     """#618: a DELETE (or a watcher hide) while the legacy backfill extracts must keep its updated_at
-    (the purge's delete time), not have it slid back to the send date, which would purge the row at once.
-    The guard is "not active", so a hidden row is held to it as well as a deleted one."""
+    (for a deleted row the purge's delete time), not have it slid back to the send date, which would purge
+    a deleted row at once. The guard is "not active", so a hidden row keeps its own as well."""
     from datetime import UTC, datetime, timedelta
     from unittest.mock import patch
 

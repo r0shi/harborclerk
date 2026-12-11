@@ -1233,8 +1233,10 @@ def test_deleted_file_hides_its_document_and_its_return_restores_it(sync_session
     assert (wf.status, doc.status, doc.pipeline_seq) == (WatchedFileStatus.active, "active", 0)
 
 
-def test_hiding_a_watched_document_moves_updated_at_and_restoring_it_does_not(sync_session, folder, tmp_path):
-    """#618: hiding (retire_watched_file) restarts the purge clock; restoring (restore_document) leaves it."""
+def test_hiding_then_restoring_a_watched_document_leaves_updated_at(sync_session, folder, tmp_path):
+    """#618: neither hiding (retire_watched_file) nor restoring (restore_document) moves updated_at.
+    A removed row is reaped by WatchedFile.removed_at, not by updated_at; a hide that moved it would
+    re-date the document for good once the file came back (a sub-folder rename caught by move detection)."""
     from datetime import UTC, datetime
 
     long_ago = datetime(2020, 1, 1, tzinfo=UTC)
@@ -1249,11 +1251,8 @@ def test_hiding_a_watched_document_moves_updated_at_and_restoring_it_does_not(sy
     sync_session.commit()
     sync_session.expire_all()
     assert doc.status == "removed"
-    hidden_at = doc.updated_at
-    assert hidden_at > long_ago
+    assert doc.updated_at == long_ago
 
-    doc.updated_at = long_ago
-    sync_session.commit()
     f.write_text("body")
     handle_event(sync_session, FileEvent(EventKind.created, folder.folder_id, "doc.txt", str(f)))
     sync_session.commit()
