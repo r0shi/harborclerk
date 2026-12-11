@@ -117,6 +117,18 @@ def claim_superseded(doc_id: uuid.UUID, stage: JobStage, job_started_at) -> bool
     return job_started_at != claim[2]
 
 
+# Lock order (#865): a transaction that writes both a document row and one of
+# its job rows locks the document row first. `_mark_stage_done` holds the row
+# across its given-up check, so a writer taking a job row first and then the
+# document (an autoflush of job changes before a document read, or a job
+# SELECT ... FOR UPDATE) could deadlock against it. Followed by
+# `_mark_stage_done`, `cancel_doc_jobs`, `worker/entry.py`'s
+# `_record_job_failure` and `_record_embed_unavailable_job`, and the
+# clear-queue route; a single flush of both orders them so already
+# (documents before ingestion_jobs, by the foreign key). `claim_next_job`
+# locks both with SKIP LOCKED and never waits.
+DOC_BEFORE_JOB_LOCK_ORDER = "documents, then ingestion_jobs"
+
 # stage → (queue_name, timeout_seconds, pipeline_status_while_running)
 STAGE_CONFIG: dict[JobStage, tuple[str, int, PipelineStatus]] = {
     JobStage.extract: ("io", 600, PipelineStatus.extracting),
@@ -896,7 +908,12 @@ def _mark_stage_done(
     filename = ""
     kept_failed: tuple[str, str | None] | None = None  # (stage, error) of a sibling that gave up
     try:
-        doc = session.execute(select(Document).where(Document.doc_id == doc_id)).scalar_one_or_none()
+        # A gating stage locks the document row first (DOC_BEFORE_JOB_LOCK_ORDER), so its
+        # given-up check below and its done commit see no sibling commit in between (#865).
+        doc_query = select(Document).where(Document.doc_id == doc_id)
+        if stage not in _BACKGROUND_STAGES:
+            doc_query = doc_query.with_for_update()
+        doc = session.execute(doc_query).scalar_one_or_none()
         if doc is None:
             logger.warning(
                 "mark_stage_done: doc %s no longer exists, skipping mark-done for %s",
@@ -984,7 +1001,9 @@ def _mark_stage_done(
             # same commit: written as done here and restored only by the
             # advance's later transaction, a crash in between left it
             # `entities_done` with nothing in flight, which reprocess-failed and
-            # the reaper never pick up (#865).
+            # the reaper never pick up (#865). The document row is locked, and
+            # the give-up locks it too, so a give-up either committed before
+            # this check (and is seen) or waits for this commit (and wins).
             given_up = _given_up_parallel_job(session, doc_id, current_seq, besides=stage)
             if given_up is not None:
                 doc.pipeline_status = PipelineStatus.error
@@ -1092,6 +1111,8 @@ def cancel_doc_jobs(doc_id: uuid.UUID) -> int:
     cancelled_jobs: list[IngestionJob] = []
     filename = None
     try:
+        # The document row before any job row (DOC_BEFORE_JOB_LOCK_ORDER).
+        doc = session.execute(select(Document).where(Document.doc_id == doc_id).with_for_update()).scalar_one_or_none()
         jobs = (
             session.execute(
                 select(IngestionJob).where(
@@ -1111,7 +1132,6 @@ def cancel_doc_jobs(doc_id: uuid.UUID) -> int:
             cancelled_jobs.append(j)
             cancelled += 1
 
-        doc = session.execute(select(Document).where(Document.doc_id == doc_id)).scalar_one_or_none()
         if doc:
             filename = _doc_filename(doc, session)
             if doc.pipeline_status not in (PipelineStatus.ready, PipelineStatus.error):

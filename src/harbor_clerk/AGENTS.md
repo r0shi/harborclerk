@@ -18,7 +18,7 @@ in `docs/architecture.md#ingestion-pipeline-stages`.
   `embed` fan out and **gate `finalize`**. `summarize` is a **background** stage
   on the `llm` queue and does not gate `finalize` (see `worker/pipeline.py`).
 - An embed the embedder cannot serve (`EmbedderUnavailableError`) is requeued
-  with a `retry_after` (`EMBED_RETRY_*`), not failed; a 4xx still fails (#619). One that gave up (`stage_gave_up`: `retry_exhausted`) is terminal until a reprocess: `advance_pipeline` re-enqueues nothing of that generation and keeps the document `error` (seq-guarded, #865).
+  with a `retry_after` (`EMBED_RETRY_*`), not failed; a 4xx still fails (#619). One that gave up (`stage_gave_up`: `retry_exhausted`) is terminal until a reprocess: `advance_pipeline` re-enqueues nothing of that generation and keeps the document `error` (seq-guarded, #865). A transaction writing a document row and its job rows locks the document first (`DOC_BEFORE_JOB_LOCK_ORDER`, `pipeline.py`).
 - **Three queues: `io`, `cpu`, `llm`.** A new stage must be assigned to one, and
   every queue must have a subscriber — a queue nobody listens to silently
   swallows work (`tests/test_docker_compose_queues.py` guards it).

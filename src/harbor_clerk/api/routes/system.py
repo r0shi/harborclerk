@@ -1227,6 +1227,25 @@ async def clear_queue(
     Use when the queue is in a bad state from bugs/restarts and needs a clean slate.
     Does NOT delete documents or re-trigger ingestion — just clears stuck jobs.
     """
+    # Lock the affected documents first, in a fixed order, before any job row
+    # (worker.pipeline.DOC_BEFORE_JOB_LOCK_ORDER): the job updates below
+    # autoflush before the documents are written.
+    active_job = (
+        select(IngestionJob.job_id)
+        .where(
+            IngestionJob.doc_id == Document.doc_id,
+            IngestionJob.status.in_([JobStatus.queued, JobStatus.running]),
+            IngestionJob.pipeline_seq == Document.pipeline_seq,
+        )
+        .exists()
+    )
+    await session.execute(
+        select(Document.doc_id)
+        .where(Document.status == "active", active_job)
+        .order_by(Document.doc_id)
+        .with_for_update()
+    )
+
     # Cancel all queued/running jobs
     result = await session.execute(
         select(IngestionJob)

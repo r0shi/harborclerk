@@ -10,10 +10,12 @@ giving up are not affected.
 """
 
 import hashlib
+import threading
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from harbor_clerk.db_sync import get_sync_session
 from harbor_clerk.embedder_client import EmbedderUnavailableError
@@ -259,8 +261,10 @@ async def test_a_reprocess_runs_a_given_up_embed_again(db_session, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_the_siblings_done_commit_itself_keeps_the_document_failed(db_session, monkeypatch):
-    """No crash window: with the advance never running (the worker died right after the done
-    commit), the document is still `error` with the give-up reason, where reprocess-failed finds it."""
+    """A give-up committed before the sibling's done commit: with the advance never running (the
+    worker died right after the done commit), the document is still `error` with the give-up reason,
+    where reprocess-failed finds it. A give-up committing during the done commit's check is
+    `test_a_give_up_committing_during_the_siblings_check_is_not_overwritten`."""
     doc_id = await _doc_in_fan_out(
         db_session,
         "crash-window",
@@ -304,3 +308,65 @@ async def test_the_give_up_reason_wins_over_older_error_text(db_session, monkeyp
 
     _jobs_, doc = _jobs(doc_id)
     assert (doc.pipeline_status, doc.error) == (PipelineStatus.error, GAVE_UP)
+
+
+def wait_until_blocked_or_done(thread: threading.Thread, *, timeout: float = 10.0) -> None:
+    """Return once ``thread`` has finished or some backend waits for a row lock; fail after ``timeout``."""
+    deadline = time.monotonic() + timeout
+    while thread.is_alive():
+        session = get_sync_session()
+        try:
+            waiting = session.execute(text("SELECT count(*) FROM pg_locks WHERE NOT granted")).scalar()
+        finally:
+            session.close()
+        if waiting:
+            return
+        assert time.monotonic() < deadline, "neither finished nor waiting for a lock"
+        time.sleep(0.05)
+
+
+@pytest.mark.asyncio
+async def test_a_give_up_committing_during_the_siblings_check_is_not_overwritten(db_session, monkeypatch):
+    """The embed's last attempt gives up after entities' done commit checked for a given-up sibling
+    and before it commits. The two serialise on the document row, so the give-up lands after the
+    done commit and the document ends `error`, with the advance never running (the worker died)."""
+    from harbor_clerk.worker import entry, pipeline
+
+    doc_id = await _doc_in_fan_out(
+        db_session,
+        "give-up-race",
+        embed_status=JobStatus.running,
+        embed_metrics={"reason": EMBED_RETRY_REASON, "retry_attempts": EMBED_RETRY_MAX_ATTEMPTS - 1},
+    )
+    claimed = _jobs(doc_id)[0][JobStage.embed].started_at
+    outcome = {}
+
+    def give_up():
+        outcome["deferral"] = entry._record_embed_unavailable_job(
+            doc_id, 0, "embedder call failed: HTTP 503", claimed_started_at=claimed
+        )
+
+    racer = threading.Thread(target=give_up, daemon=True)
+    real_check = pipeline._given_up_parallel_job
+
+    def check_then_give_up(session, *args, **kwargs):
+        found = real_check(session, *args, **kwargs)
+        assert found is None, "premise: the embed has not given up when entities checks"
+        racer.start()
+        wait_until_blocked_or_done(racer)  # unserialised, the give-up commits right here
+        return found
+
+    monkeypatch.setattr(pipeline, "_given_up_parallel_job", check_then_give_up)
+    monkeypatch.setattr(pipeline, "advance_pipeline", lambda _doc_id: None)
+
+    mark_stage_done(doc_id, JobStage.entities)
+    racer.join(timeout=15)
+
+    assert not racer.is_alive(), "the give-up never finished"
+    assert outcome["deferral"] is not None and outcome["deferral"].disposition == "error", "premise"
+    jobs, doc = _jobs(doc_id)
+    assert jobs[JobStage.entities].status == JobStatus.done
+    assert jobs[JobStage.embed].metrics.get("retry_exhausted") is True
+    assert (doc.pipeline_status, doc.error) == (PipelineStatus.error, jobs[JobStage.embed].error), (
+        "the give-up was overwritten by the sibling's done status"
+    )
