@@ -6,6 +6,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import Response
+from minio.error import S3Error
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -898,9 +899,12 @@ async def download_document(
         storage = get_storage()
         try:
             obj = storage.get_object(doc.original_bucket, doc.original_object_key)
-        except (FileNotFoundError, ValueError) as exc:
-            # Missing, or a stored key the filesystem backend refuses (a legacy row
-            # whose key has an empty, `.` or `..` segment, #853): nothing to send.
+        except (FileNotFoundError, ValueError, S3Error) as exc:
+            # Missing (a file, or a MinIO object), or a stored key the filesystem
+            # backend refuses (a legacy row whose key has an empty, `.` or `..`
+            # segment, #853): nothing to send. Any other MinIO error is not a 404.
+            if isinstance(exc, S3Error) and exc.code != "NoSuchKey":
+                raise
             logger.warning("Stored original of doc %s cannot be read: %s", log_safe(doc_id), log_safe(exc))
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Source file unavailable")
         file_bytes = obj.read()
