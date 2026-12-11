@@ -561,14 +561,21 @@ def test_concurrent_runs_are_serialised_and_rewrite_once(alembic_cfg, sync_engin
         _wait_until(lambda: (_activity(sync_engine, first) or (None, None))[1] == "Lock", "the first run to block")
         _start(second)
 
+        waiting: list[tuple] = []
+
         def _second_waiting() -> bool:
             # Blocked in a lock (pg_advisory_lock, or the same ALTER without any lock), or polling:
-            # idle between tries, its last statement the COMMIT that ends each try.
+            # idle between tries, its last statement the COMMIT that ends each try. The snapshot that
+            # matched is the one asserted on below: a fresh sample can catch the poller mid-try,
+            # `active` rather than `idle` (#961).
             act = _activity(sync_engine, second)
-            return act is not None and (act[1] == "Lock" or (act[0] == "idle" and (act[3] or "").startswith("COMMIT")))
+            if act is not None and (act[1] == "Lock" or (act[0] == "idle" and (act[3] or "").startswith("COMMIT"))):
+                waiting.append(act)
+                return True
+            return False
 
         _wait_until(_second_waiting, "the second run to wait")
-        second_while_waiting = _activity(sync_engine, second)
+        second_while_waiting = waiting[-1]
         blocker_tx.rollback()
         outputs = [p.communicate(timeout=120)[0] for p in procs]
         assert [p.returncode for p in procs] == [0, 0], [out[-800:] for out in outputs]
