@@ -6,7 +6,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime
 
-from sqlalchemy import select, text, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from harbor_clerk.db_sync import get_sync_session
@@ -737,15 +737,15 @@ def advance_pipeline(doc_id: uuid.UUID) -> None:
         # A parallel stage that gave up (its retry budget spent, #862) is
         # terminal until a human reprocesses, which bumps pipeline_seq (#865).
         # Re-enqueueing it when its sibling finished wiped the give-up record and
-        # started the budget over. Its document stays failed: the sibling's
-        # mark_stage_done has just written its own done status over the error.
-        given_up = [j for j in all_jobs if j.stage in _PARALLEL_STAGES and stage_gave_up(j)]
-        if given_up and (doc.pipeline_status != PipelineStatus.error or not doc.error):
-            doc.pipeline_status = PipelineStatus.error
-            doc.error = doc.error or given_up[0].error
+        # started the budget over. Nothing else of this generation runs either
+        # (finalize can never follow), and the document stays failed.
+        given_up = next((j for j in all_jobs if j.stage in _PARALLEL_STAGES and stage_gave_up(j)), None)
+        if given_up is not None:
+            _keep_given_up_document_failed(session, doc, current_seq, given_up, filename)
+            return
         to_enqueue: list[JobStage] = []
         for stage in _PARALLEL_STAGES:
-            if stage in completed or stage in in_flight or any(j.stage == stage for j in given_up):
+            if stage in completed or stage in in_flight:
                 continue
             # Skip entities if spaCy NER unavailable
             if stage == JobStage.entities and not _is_ner_available():
@@ -814,6 +814,34 @@ def advance_pipeline(doc_id: uuid.UUID) -> None:
         logger.info("Pipeline advance for doc %s (complete=%s)", doc_id, all_stages_done)
     finally:
         session.close()
+
+
+def _keep_given_up_document_failed(session, doc: Document, seq: int, given_up: IngestionJob, filename: str) -> None:
+    """Put ``doc`` back to ``error`` for a stage that gave up, and announce it (#865).
+
+    The sibling stage whose finish ran this advance has just written its own
+    done status over the failure. Guarded on ``pipeline_seq``: a reprocess
+    committed since the document was read owns the row, and its run must not
+    be painted ``error``. A document that already shows the failure is left
+    alone, and nothing is published.
+    """
+    restored = session.execute(
+        update(Document)
+        .where(
+            Document.doc_id == doc.doc_id,
+            Document.pipeline_seq == seq,
+            (Document.pipeline_status != PipelineStatus.error) | Document.error.is_(None),
+        )
+        .values(
+            pipeline_status=PipelineStatus.error,
+            error=func.coalesce(Document.error, given_up.error),
+        )
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    session.commit()
+    if restored:
+        logger.info("Doc %s stays failed: %s gave up (%s)", doc.doc_id, given_up.stage.value, given_up.error)
+        publish_job_event(doc.doc_id, given_up.stage.value, "error", error=given_up.error, filename=filename)
 
 
 def mark_stage_done(
