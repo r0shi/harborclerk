@@ -492,15 +492,36 @@ class ScopedFastMCP(FastMCP):
         allowed = principal.key_scope.effective_tools
         return [t for t in all_tools if t.name in allowed]
 
+    async def _run_tool(self, name, arguments):
+        """``FastMCP.call_tool``, with an unexpected exception's text kept out of the result (CWE-209).
+
+        FastMCP wraps whatever a tool raises as ``ToolError(f"Error executing tool {name}: {e}")``, and the
+        server returns that text to the caller, an external agent: a database error carries its statement, an
+        OSError its path. Authored failures keep their text: a ``PermissionError`` ("Not authenticated",
+        "Admin access required"), a ``ToolError`` a tool raised itself, and FastMCP's validation of the caller's
+        own arguments. Anything else is a stable code and a reference to the log line with the detail, as the
+        chat tools' results are (``llm/tools.py::execute_tool``)."""
+        from mcp.server.fastmcp.exceptions import ToolError
+        from pydantic import ValidationError
+
+        try:
+            return await super().call_tool(name, arguments)
+        except ToolError as exc:
+            cause = exc.__cause__
+            if cause is None or isinstance(cause, (PermissionError, ToolError, ValidationError)):
+                raise
+            ref = public_error(cause, what=f"MCP tool {log_safe(name)}", log=logger, traceback=True)
+            raise ToolError(f"Error executing tool {name}: {ref}") from cause
+
     async def call_tool(self, name, arguments):
         try:
             principal = _get_principal()
         except PermissionError:
-            return await super().call_tool(name, arguments)
+            return await self._run_tool(name, arguments)
 
         # Only instrument API key calls
         if principal.type != "api_key":
-            return await super().call_tool(name, arguments)
+            return await self._run_tool(name, arguments)
 
         import time
 
@@ -574,7 +595,7 @@ class ScopedFastMCP(FastMCP):
         # --- Execute tool ---
         t0 = time.monotonic()
         try:
-            result = await super().call_tool(name, arguments)
+            result = await self._run_tool(name, arguments)
         except Exception as exc:
             duration_ms = int((time.monotonic() - t0) * 1000)
             try:

@@ -22,7 +22,7 @@ import uuid
 from typing import TYPE_CHECKING
 
 from harbor_clerk.api.scope import UserScope
-from harbor_clerk.error_text import describe_error, message_or_type
+from harbor_clerk.error_text import message_or_type, public_error
 
 if TYPE_CHECKING:
     from harbor_clerk.llm.models import ModelInfo
@@ -898,8 +898,11 @@ async def execute_tool(
         # unexpected exceptions below.
         return json.dumps({"error": message_or_type(e)})
     except Exception as e:
-        logger.exception("Tool execution error: %s", name)
-        return json.dumps({"error": describe_error(e)})
+        # Exception text is for the log, not a response (CWE-209, CodeQL alert 1): this string is streamed to the
+        # browser as the tool_result's raw_result, stored as the tool row and read by the model. A database error
+        # carries its statement, an OSError its path. The result carries a stable code and the reference to the log
+        # line with the detail and the traceback.
+        return json.dumps({"error": public_error(e, what=f"Tool {name}", log=logger, traceback=True)})
     finally:
         if token is not None:
             _mcp_principal.reset(token)
