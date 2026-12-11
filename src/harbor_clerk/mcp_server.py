@@ -1122,7 +1122,11 @@ async def kb_search(
     if doc_ids is not None:
         if len(doc_ids) > 50:
             return json.dumps({"error": "doc_ids limited to 50 entries"})
-        parsed_doc_ids = [_parse_uuid(d, "doc_ids") for d in doc_ids]
+        try:
+            parsed_doc_ids = [_parse_uuid(d, "doc_ids") for d in doc_ids]
+        except ToolInputError as exc:
+            # Returned, not raised: the tool's contract for a bad id (as kb_find_related's), which the CLI reads.
+            return json.dumps({"error": str(exc)})
 
     # Parse dates
     parsed_after = None
@@ -1419,7 +1423,11 @@ async def kb_find_all(
     if doc_ids is not None:
         if len(doc_ids) > 50:
             return json.dumps({"error": "doc_ids limited to 50 entries"})
-        parsed_doc_ids = [_parse_uuid(d, "doc_ids") for d in doc_ids]
+        try:
+            parsed_doc_ids = [_parse_uuid(d, "doc_ids") for d in doc_ids]
+        except ToolInputError as exc:
+            # Returned, not raised: the tool's contract for a bad id (as kb_find_related's), which the CLI reads.
+            return json.dumps({"error": str(exc)})
 
     # Parse dates
     parsed_after = None
@@ -1625,14 +1633,21 @@ async def kb_batch_search(
     if doc_id is not None and doc_ids is not None:
         return json.dumps({"error": "Cannot specify both doc_id and doc_ids"})
 
-    did = _parse_uuid(doc_id, "doc_id") if doc_id else None
+    try:
+        did = _parse_uuid(doc_id, "doc_id") if doc_id else None
+    except ToolInputError as exc:
+        return json.dumps({"error": str(exc)})
 
     # Parse doc_ids
     parsed_doc_ids = None
     if doc_ids is not None:
         if len(doc_ids) > 50:
             return json.dumps({"error": "doc_ids limited to 50 entries"})
-        parsed_doc_ids = [_parse_uuid(d, "doc_ids") for d in doc_ids]
+        try:
+            parsed_doc_ids = [_parse_uuid(d, "doc_ids") for d in doc_ids]
+        except ToolInputError as exc:
+            # Returned, not raised: the tool's contract for a bad id (as kb_find_related's), which the CLI reads.
+            return json.dumps({"error": str(exc)})
 
     # Parse dates
     parsed_after = None

@@ -792,32 +792,91 @@ async def test_an_mcp_tool_reports_an_os_permission_error_as_a_reference(raising
     _logged_under(caplog, match.group(1))
 
 
+_BAD_ID_RESULTS = [
+    pytest.param("kb_search", {"query": "x", "doc_ids": ["nope"]}, "doc_ids is not a valid id: 'nope'", id="search"),
+    pytest.param(
+        "kb_find_all", {"query": "x", "doc_ids": ["Lease"]}, "doc_ids is not a valid id: 'Lease'", id="find-all"
+    ),
+    pytest.param(
+        "kb_batch_search", {"queries": ["x"], "doc_ids": ["nope"]}, "doc_ids is not a valid id: 'nope'", id="batch"
+    ),
+    pytest.param(
+        "kb_batch_search", {"queries": ["x"], "doc_id": "Lease"}, "doc_id is not a valid id: 'Lease'", id="batch-id"
+    ),
+    pytest.param("kb_find_related", {"doc_id": "Lease"}, "Invalid doc_id: Lease", id="find-related"),
+    pytest.param("kb_read_document", {"doc_id": "Lease"}, "Invalid doc_id: Lease", id="read-document"),
+]
+
+
+async def _mcp_result(function: str, arguments: dict) -> dict:
+    """The tool's result over MCP, as a JSON object: it must not be an error raised (``isError``)."""
+    from harbor_clerk.mcp_server import _mcp_principal, mcp
+
+    token = _mcp_principal.set(Principal(type="user", id=uuid.uuid4(), role="admin"))
+    try:
+        async with asyncio.timeout(10):
+            content, _structured = await mcp.call_tool(function, arguments)
+    finally:
+        _mcp_principal.reset(token)
+    return json.loads(content[0].text)
+
+
+@pytest.mark.parametrize(("function", "arguments", "message"), _BAD_ID_RESULTS)
+@pytest.mark.asyncio
+async def test_a_bad_id_where_a_tool_returned_an_error_result_still_does(function, arguments, message):
+    """These tools answered a bad id with a ``{"error": ...}`` result on main, and the CLI and an API-key request log
+    read that shape (a raised error is ``isError``: the CLI printed its repr and the log said status=error). The
+    message is ``_parse_uuid``'s where the tool now uses it; the shape is unchanged."""
+    assert await _mcp_result(function, arguments) == {"error": message}
+
+
 @pytest.mark.parametrize(
     ("function", "arguments", "message"),
     [
         pytest.param("kb_search", {"query": "x", "doc_ids": [5]}, "doc_ids is not a valid id: '5'", id="search"),
         pytest.param(
-            "kb_find_all", {"query": "x", "doc_ids": ["Lease"]}, "doc_ids is not a valid id: 'Lease'", id="find-all"
-        ),
-        pytest.param(
             "kb_batch_search", {"queries": ["x"], "doc_ids": [None]}, "doc_ids is not a valid id: 'None'", id="batch"
-        ),
-        pytest.param(
-            "kb_batch_search", {"queries": ["x"], "doc_id": "Lease"}, "doc_id is not a valid id: 'Lease'", id="batch-id"
         ),
     ],
 )
 @pytest.mark.asyncio
-async def test_a_malformed_element_of_doc_ids_is_named(function, arguments, message):
-    """``doc_ids`` elements go through the same parse as ``doc_id``: a non-string element (an int from a chat model)
-    raised a TypeError or AttributeError past ``except ValueError``, now reported only as a reference."""
+async def test_a_non_string_element_of_doc_ids_is_named(function, arguments, message):
+    """A non-string element (an int from a chat model) raised a TypeError or AttributeError past ``except
+    ValueError``; it goes through ``_parse_uuid`` and is returned as the tool's error result."""
     import harbor_clerk.mcp_server as mcp_server
-    from harbor_clerk.error_text import ToolInputError
 
     token = mcp_server._mcp_principal.set(Principal(type="user", id=uuid.uuid4(), role="admin"))
     try:
-        with pytest.raises(ToolInputError) as raised:
-            await asyncio.wait_for(getattr(mcp_server, function)(**arguments), 10)
+        result = await asyncio.wait_for(getattr(mcp_server, function)(**arguments), 10)
     finally:
         mcp_server._mcp_principal.reset(token)
-    assert str(raised.value) == message
+    assert json.loads(result) == {"error": message}
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+@pytest.mark.asyncio
+async def test_the_cli_shows_a_bad_doc_ids_error_as_the_error(as_json, capsys):
+    """``harbor-clerk search --doc-ids nope`` against the tool's real result: ``error: ...`` in text, the
+    ``{"error": ...}`` object with ``--json`` (a script's ``jq -e '.error'``), not a repr of a string."""
+    from unittest.mock import MagicMock
+
+    from harbor_clerk.cli import main as cli_main
+
+    payload = await _mcp_result("kb_search", {"query": "x", "doc_ids": ["nope"]})
+    with (
+        patch("harbor_clerk.cli.commands.search.McpHttpClient") as client_class,
+        patch("harbor_clerk.cli.commands.search.resolve_config") as resolve,
+    ):
+        client = MagicMock()
+        client.call_tool.return_value = payload
+        client.__enter__.return_value = client
+        client.__exit__.return_value = False
+        client_class.return_value = client
+        resolve.return_value = MagicMock(url="https://test", api_key="hc_t")
+        cli_main.main(["search", "x", "--doc-ids", "nope", *(["--json"] if as_json else ["--format", "text"])])
+    assert client.call_tool.call_args.args[1]["doc_ids"] == ["nope"]
+    out = capsys.readouterr().out
+    if as_json:
+        assert json.loads(out) == {"error": "doc_ids is not a valid id: 'nope'"}
+    else:
+        assert out.strip() == "error: doc_ids is not a valid id: 'nope'"
