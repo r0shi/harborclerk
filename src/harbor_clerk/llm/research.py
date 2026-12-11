@@ -16,7 +16,7 @@ from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from harbor_clerk.api.scope import UserScope, apply_folder_scope, build_user_scope
@@ -35,6 +35,7 @@ from harbor_clerk.log_setup import log_safe
 from harbor_clerk.models.chat_message import ChatMessage
 from harbor_clerk.models.conversation import Conversation
 from harbor_clerk.models.document import Document
+from harbor_clerk.models.enums import PipelineStatus
 from harbor_clerk.models.research_state import ResearchState
 from harbor_clerk.search_types import SEMANTIC_UNAVAILABLE_NOTICE
 
@@ -505,23 +506,31 @@ _SWEEP_DOC_LIST_MAX_CHARS = 3000
 
 
 async def _fetch_document_list(user_scope: UserScope | None = None) -> list[dict]:
-    """The titles the sweep strategy's planning prompt lists: active documents only, within the folder scope.
+    """The titles the sweep strategy's planning prompt lists: distinct, non-blank titles of active documents whose
+    pipeline finished, within the folder scope.
 
     A document is ``active``, ``deleted`` (by the user, ``api/routes/documents.py``, or its mail label gone,
     ``mail/document_lifecycle.py``) or ``removed`` (its watched file gone, ``watcher/visibility.py``). This
     read ``"ready"``, which none ever is, so the list was always empty and the sweep planned from the topic
-    summary alone (#921). Capped at what the prompt shows."""
+    summary alone (#921). Only ``pipeline_status`` ready: a document still ingesting, or failed, has no chunks for
+    the planned queries to find. A title listed once: every subject-less message is ``(no subject)``, which sorts
+    first and filled the list. Blank titles are left out before the cap, so they take no slot of it."""
     async with async_session_factory() as session:
         query = (
-            select(Document.doc_id, Document.title)
-            .where(Document.status == "active")
+            select(Document.title)
+            .where(
+                Document.status == "active",
+                Document.pipeline_status == PipelineStatus.ready,
+                func.trim(Document.title) != "",
+            )
+            .distinct()
             .order_by(Document.title)
             .limit(_SWEEP_DOC_LIST_LIMIT)
         )
         if user_scope and user_scope.folder_ids:
             query = apply_folder_scope(query, user_scope.folder_ids)
         result = await session.execute(query)
-        return [{"doc_id": str(row.doc_id), "title": row.title} for row in result.all()]
+        return [{"title": title} for title in result.scalars().all()]
 
 
 _COMPARATIVE_QUESTION_RE = re.compile(
@@ -590,14 +599,16 @@ def _build_synthesis_messages(user_question: str, notes: str) -> list[dict]:
 
 def _sweep_title_block(doc_list: list[dict]) -> str:
     """The planning prompt's list of titles: one line each, whitespace collapsed (a subject's line break would
-    read as another entry), each cut at ``_SWEEP_TITLE_MAX_CHARS``, and whole lines only up to
+    read as another entry), each once, each cut at ``_SWEEP_TITLE_MAX_CHARS``, and whole lines only up to
     ``_SWEEP_DOC_LIST_MAX_CHARS`` in all."""
     lines: list[str] = []
+    seen: set[str] = set()
     total = 0
     for doc in doc_list[:_SWEEP_DOC_LIST_LIMIT]:
         title = " ".join(str(doc.get("title") or "").split())
-        if not title:
+        if not title or title in seen:
             continue
+        seen.add(title)
         if len(title) > _SWEEP_TITLE_MAX_CHARS:
             title = title[: _SWEEP_TITLE_MAX_CHARS - 1].rstrip() + "…"
         line = f"- {title}"

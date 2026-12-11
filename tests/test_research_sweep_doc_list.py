@@ -1,4 +1,4 @@
-"""The sweep strategy's document list holds the corpus's active documents (#921).
+"""The sweep strategy's document list holds the corpus's active, searchable documents, each title once (#921).
 
 ``_fetch_document_list`` filtered on ``status == "ready"``, a status no document ever takes (they are ``active``,
 ``deleted`` or ``removed``), so the list was always empty and the sweep planned its queries from the topic summary
@@ -22,7 +22,8 @@ from tests.test_research_engine_scope_threading import (  # noqa: F401 — fixtu
 from tests.test_research_fan_out_progress import _fake_execute_tool
 
 
-async def _documents(db_session, **titles_by_status: list[str]) -> None:
+async def _documents(db_session, pipeline: dict | None = None, **titles_by_status: list[str]) -> None:
+    """Documents by ``status``, each with ``pipeline_status`` ready unless ``pipeline`` maps its title to another."""
     from harbor_clerk.models.document import Document
     from harbor_clerk.models.enums import PipelineStatus
 
@@ -30,9 +31,8 @@ async def _documents(db_session, **titles_by_status: list[str]) -> None:
     for status, titles in titles_by_status.items():
         for title in titles:
             n += 1
-            db_session.add(
-                Document(title=title, status=status, sha256=bytes([n % 256]) * 32, pipeline_status=PipelineStatus.ready)
-            )
+            stage = (pipeline or {}).get(title, PipelineStatus.ready)
+            db_session.add(Document(title=title, status=status, sha256=bytes([n % 256]) * 32, pipeline_status=stage))
     await db_session.commit()
 
 
@@ -67,7 +67,27 @@ async def test_the_sweep_list_keeps_the_folder_scope(
     await db_session.commit()
 
     listed = await research_module._fetch_document_list(user_scope=UserScope(folder_ids=[folder_a.folder_id]))
-    assert [d["doc_id"] for d in listed] == [str(docs_in_a[0].doc_id)]
+    assert [d["title"] for d in listed] == [docs_in_a[0].title]
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_list_holds_each_searchable_title_once(
+    db_session,
+    mock_research_session_factory,  # noqa: F811
+):
+    """A mailbox's subject-less messages are all ``(no subject)`` and a thread repeats ``Re: X``: listed once each.
+    A document still ingesting, or failed, has no chunks for a planned query to find: not listed. A blank title is
+    not a line."""
+    from harbor_clerk.models.enums import PipelineStatus
+
+    await _documents(
+        db_session,
+        pipeline={"Draft still embedding": PipelineStatus.embedding, "Scan that failed": PipelineStatus.error},
+        active=["(no subject)", "(no subject)", "(no subject)", "", "   ", "Re: Lease", "Re: Lease", "Lease"]
+        + ["Draft still embedding", "Scan that failed"],
+    )
+    listed = await research_module._fetch_document_list()
+    assert [d["title"] for d in listed] == ["(no subject)", "Lease", "Re: Lease"]
 
 
 @pytest.mark.asyncio
@@ -77,7 +97,8 @@ async def test_the_sweep_list_is_capped_at_what_the_planning_prompt_shows(
     monkeypatch,
 ):
     monkeypatch.setattr(research_module, "_SWEEP_DOC_LIST_LIMIT", 2)
-    await _documents(db_session, active=["C report", "A report", "B report"])
+    # Blank titles and repeats take no slot of the cap.
+    await _documents(db_session, active=["C report", "", " ", "A report", "A report", "B report"])
     listed = await research_module._fetch_document_list()
     assert [d["title"] for d in listed] == ["A report", "B report"]
 
@@ -89,11 +110,20 @@ async def test_a_sweep_plans_from_the_active_titles(
     unscoped_research_state,  # noqa: F811
     mock_research_session_factory,  # noqa: F811
 ):
-    """End to end: a research run on the sweep strategy sends the planning call the active titles, and only those."""
+    """End to end: a research run on the sweep strategy sends the planning call the searchable active titles, each
+    once, and nothing else."""
+    from harbor_clerk.models.enums import PipelineStatus
+
     conv, state = unscoped_research_state
     state.strategy = "sweep"
     await db_session.commit()
-    await _documents(db_session, active=["Lease agreement"], deleted=["Deleted memo"], removed=["Removed invoice"])
+    await _documents(
+        db_session,
+        pipeline={"Draft in progress": PipelineStatus.chunking},
+        active=["Lease agreement", "(no subject)", "Annual report", "(no subject)", "Draft in progress"],
+        deleted=["Deleted memo"],
+        removed=["Removed invoice"],
+    )
 
     mock_client = _make_mock_httpx_client(
         planning_resp=_make_planning_response(["termination notice period"]),
@@ -108,7 +138,8 @@ async def test_a_sweep_plans_from_the_active_titles(
 
     planning_payload = mock_client.post.await_args_list[0].kwargs["json"]
     planning_prompt = json.dumps(planning_payload["messages"])
-    assert "Documents in corpus" in planning_prompt and "- Lease agreement" in planning_prompt
+    assert _title_lines(planning_payload["messages"]) == ["- (no subject)", "- Annual report", "- Lease agreement"]
+    assert "Draft in progress" not in planning_prompt
     assert "Deleted memo" not in planning_prompt and "Removed invoice" not in planning_prompt
 
 
@@ -151,3 +182,9 @@ async def test_the_planning_prompt_keeps_the_fifty_title_cap(monkeypatch):
     titles = [{"doc_id": str(i), "title": f"Doc {i:02d}"} for i in range(60)]
     lines = _title_lines(await _planning_prompt(monkeypatch, titles))
     assert lines == [f"- Doc {i:02d}" for i in range(50)]
+
+
+@pytest.mark.asyncio
+async def test_the_planning_prompt_lists_a_title_once_whatever_its_spacing(monkeypatch):
+    titles = [{"title": "Re:  Lease"}, {"title": "Re: Lease\n"}, {"title": "Re: Lease"}, {"title": "Annual report"}]
+    assert _title_lines(await _planning_prompt(monkeypatch, titles)) == ["- Re: Lease", "- Annual report"]
