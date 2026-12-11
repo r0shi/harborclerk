@@ -672,3 +672,41 @@ async def test_confirm_new_version_of_a_dot_named_upload_stores_under_a_file_nam
     after = (await db_session.execute(select(Document).where(Document.doc_id == doc_id))).scalar_one()
     assert after.original_object_key == f"originals/docs/{doc_id}/file"
     assert get_storage().get_object(after.original_bucket, after.original_object_key).read() == content
+
+
+@pytest.mark.parametrize("client_name", ["a/b/report.txt", "../../report.txt"])
+@pytest.mark.parametrize("mode", ["auto-confirm", "review-confirm"])
+async def test_a_client_name_with_directory_parts_names_the_document_by_the_file_alone(
+    client, db_session, admin_user, admin_token, client_name, mode
+):
+    """Both ways of creating a document from a session upload name it `report.txt`, as main's
+    auto-confirm did; the directory parts the client sent are not the document's name."""
+    import uuid
+
+    from sqlalchemy import select
+
+    from harbor_clerk.models import Document
+
+    content = f"{mode} {client_name}".encode()
+    if mode == "auto-confirm":
+        resp = await client.post(
+            "/api/uploads/sessions", json={"total_files": 1, "auto_confirm": True}, headers=auth_header(admin_token)
+        )
+        resp = await client.post(
+            f"/api/uploads/sessions/{resp.json()['session_id']}/files",
+            files={"file": (client_name, io.BytesIO(content), "text/plain")},
+            headers=auth_header(admin_token),
+        )
+    else:
+        upload_id = await _pending_upload(client, admin_token, client_name, content)
+        resp = await client.post(
+            "/api/uploads/confirm",
+            json={"upload_id": upload_id, "action": "new_document"},
+            headers=auth_header(admin_token),
+        )
+    assert resp.status_code == 200, resp.text
+    doc_id = uuid.UUID(resp.json()["doc_id"])
+    db_session.expire_all()
+    doc = (await db_session.execute(select(Document).where(Document.doc_id == doc_id))).scalar_one()
+    assert (doc.title, doc.canonical_filename) == ("report", "report.txt")
+    assert doc.original_object_key == f"originals/docs/{doc_id}/report.txt"

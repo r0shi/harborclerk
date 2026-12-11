@@ -5,6 +5,7 @@ import hashlib
 import io
 import logging
 import mimetypes
+import os
 import uuid
 from datetime import UTC, datetime
 
@@ -39,6 +40,18 @@ from harbor_clerk.watched_source import watched_state_async
 from harbor_clerk.worker.pipeline import queue_extract_for_current_pipeline, reset_and_queue_extract_for_doc
 
 logger = logging.getLogger(__name__)
+
+
+def _document_filename(client_name: str | None) -> str:
+    """The name a new document takes from an upload: the last component of the client's filename.
+
+    A client may send directory parts (``a/b/report.pdf``, ``../x.pdf``); the
+    document is named by the file alone, ``report.pdf``. Display only, not
+    sanitised for storage: the key's last segment is `safe_object_name`'s.
+    """
+    return os.path.basename(client_name or "") or "file"
+
+
 router = APIRouter(tags=["uploads"])
 
 
@@ -212,7 +225,7 @@ async def _confirm_single(
         )
 
     if action == "new_document":
-        filename = upload.original_filename
+        filename = _document_filename(upload.original_filename)
         title = filename.rsplit(".", 1)[0] if "." in filename else filename
         safe_name = safe_object_name(filename)
         # Allocate canonical storage key
@@ -564,9 +577,10 @@ async def upload_file_to_session(
 
     if us.auto_confirm:
         # Auto-confirm: create Document directly with all content fields
-        # The user's filename names the document, as in review-mode confirm; the
+        # The client's filename names the document, as in review-mode confirm; the
         # safe name is only the storage key's last segment (#853).
-        title = fname.rsplit(".", 1)[0] if "." in fname else fname
+        filename = _document_filename(fname)
+        title = filename.rsplit(".", 1)[0] if "." in filename else filename
         safe_name = safe_object_name(fname)
         new_doc_id = uuid.uuid4()
         canonical_key = f"originals/docs/{new_doc_id}/{safe_name}"
@@ -581,7 +595,7 @@ async def upload_file_to_session(
         doc = Document(
             doc_id=new_doc_id,
             title=title,
-            canonical_filename=fname,
+            canonical_filename=filename,
             sha256=sha256_bytes,
             pipeline_status=PipelineStatus.queued,
             mime_type=mime,
