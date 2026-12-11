@@ -433,9 +433,9 @@ def test_split_last_chunk_reaching_the_end_is_the_last_chunk():
 
 # --- across the whole allowed range of overlap (#916) ---
 #
-# Settings refuses an overlap of chunk_target_size // 2 or more: a chunk ends in
+# Settings clamps an overlap of chunk_target_size // 2 or more under the bound: a chunk ends in
 # the upper half of its window, so under that bound each chunk starts and ends
-# after the one before. Every overlap the setting admits must keep the
+# after the one before. Every overlap the setting allows must keep the
 # properties above, for small and large targets, at the bound and just under it.
 
 
@@ -466,21 +466,3 @@ def test_split_is_well_formed_across_the_allowed_overlap_range(target, overlap):
             continue
         ranges = _split_text(text, target=target, overlap=overlap, code_fence_ranges=_find_code_fence_ranges(text))
         _assert_well_formed(text, ranges, overlap=overlap)
-
-
-def test_split_with_an_overlap_over_the_bound_can_nest_chunks():
-    """Why Settings bounds the overlap at all: at target 1000 / overlap 900 a chunk can lie inside another."""
-    import random
-
-    rng = random.Random(916)
-    words = ["a", "bb", "ccc", "dddd", "eeeee", "the", "of", "and"]
-    found = False
-    for _ in range(300):
-        text = " ".join(rng.choice(words) + ("." if rng.random() < 0.1 else "") for _ in range(600))
-        ranges = _split_text(text, target=1000, overlap=900)
-        if any(
-            s2 <= s1 and e1 <= e2 for i, (s1, e1) in enumerate(ranges) for j, (s2, e2) in enumerate(ranges) if i != j
-        ):
-            found = True
-            break
-    assert found

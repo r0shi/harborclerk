@@ -2,14 +2,17 @@ import json
 import logging
 import os
 import tempfile
+import threading
 
-from pydantic import Field, ValidationInfo, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
 
 
 STORAGE_BACKENDS = ("filesystem", "minio")
+
+CHUNK_TARGET_SIZE_DEFAULT = 1000
 
 
 class Settings(BaseSettings):
@@ -91,11 +94,12 @@ class Settings(BaseSettings):
     # Chunking. The overlap must be under half the target (#916): every chunk
     # but the last is longer than half the target (`_split_text` ends one in the
     # upper half of its window), so under that bound each chunk starts and ends
-    # after the one before. A larger overlap can put one wholly inside another
-    # (found at target 1000, overlap 900). `_chunk_overlap_under_half_target`
-    # enforces it on both fields, at startup and on a config.json overlay alike.
-    chunk_target_size: int = Field(default=1000, ge=2)
-    chunk_overlap: int = Field(default=150, ge=0)
+    # after the one before; a larger overlap can put one wholly inside another.
+    # A value out of range is clamped with a warning, never refused, from the
+    # environment and config.json alike (`_clamp_chunk_overlap`): as with
+    # LLM_CONTEXT_TOKENS, a bad value must not crash-loop every service.
+    chunk_target_size: int = Field(default=CHUNK_TARGET_SIZE_DEFAULT)
+    chunk_overlap: int = Field(default=150)
     # Most chunks one document may produce, whatever its source, before it is
     # failed as too large instead of feeding the embedder for an hour (#619).
     # A watched folder had no bound at all (the CUAD dataset's own 38 MB JSON
@@ -241,27 +245,18 @@ class Settings(BaseSettings):
         )
         return 0
 
-    @field_validator("chunk_target_size", "chunk_overlap")
-    @classmethod
-    def _chunk_overlap_under_half_target(cls, value: int, info: ValidationInfo) -> int:
-        """Refuse a chunk_overlap of chunk_target_size // 2 or more (#916).
+    @model_validator(mode="after")
+    def _chunk_overlap_under_half_target(self) -> "Settings":
+        """Clamp the chunk settings into range (#916), unless `_apply_to` is mid-overlay.
 
-        Checked from whichever side is being set, against the other's current
-        value: at construction the target is validated first and the overlap
-        (BaseSettings validates defaults too) checks against it; an assignment of
-        either (config.json, through `_apply_to`) checks against the value the
-        other already has, and a refused assignment changes nothing.
+        Runs at construction and on every validated assignment. The overlay
+        assigns its keys one at a time, and a pair valid together can be out of
+        range key by key (a smaller target against the old overlap), so it
+        defers the clamp and applies it once at the end.
         """
-        if info.field_name == "chunk_overlap":
-            target, overlap = info.data.get("chunk_target_size"), value
-        else:
-            target, overlap = value, info.data.get("chunk_overlap")
-        if target is not None and overlap is not None and overlap >= target // 2:
-            raise ValueError(
-                f"chunk_overlap ({overlap}) must be less than half of chunk_target_size ({target}), "
-                f"at most {target // 2 - 1}; a larger overlap can put one chunk wholly inside another"
-            )
-        return value
+        if not getattr(_chunk_clamp_deferred, "active", False):
+            _clamp_chunk_overlap(self)
+        return self
 
     @field_validator("public_url", "local_mcp_url")
     @classmethod
@@ -279,6 +274,42 @@ class Settings(BaseSettings):
         if value not in STORAGE_BACKENDS:
             raise ValueError(f"STORAGE_BACKEND must be one of {', '.join(STORAGE_BACKENDS)}; got {v!r}")
         return value
+
+
+# Set by `_apply_to` while it assigns config.json keys one by one (see
+# `Settings._chunk_overlap_under_half_target`). Thread-local: the refreshers
+# overlay from several threads.
+_chunk_clamp_deferred = threading.local()
+
+
+def _clamp_chunk_overlap(settings: Settings) -> None:
+    """Bring chunk_target_size and chunk_overlap into range in place, logging each change (#916).
+
+    A target under 2 is the default (at 0 the splitter never advances; at 1 no
+    overlap is in range). A negative overlap is 0. An overlap of half the
+    target or more is ``target // 2 - 1``, the largest under the bound.
+    Assigned directly, not validated, so it never re-enters the validator.
+    """
+    target, overlap = settings.chunk_target_size, settings.chunk_overlap
+    if target < 2:
+        logger.warning("chunk_target_size=%d is under 2; using the default, %d", target, CHUNK_TARGET_SIZE_DEFAULT)
+        target = CHUNK_TARGET_SIZE_DEFAULT
+    if overlap < 0:
+        logger.warning("chunk_overlap=%d is negative; using 0", overlap)
+        overlap = 0
+    if overlap >= target // 2:
+        clamped = target // 2 - 1
+        logger.warning(
+            "chunk_overlap=%d is not under half of chunk_target_size=%d (a larger overlap can put one chunk "
+            "wholly inside another); using %d",
+            overlap,
+            target,
+            clamped,
+        )
+        overlap = clamped
+    if (target, overlap) != (settings.chunk_target_size, settings.chunk_overlap):
+        settings.__dict__["chunk_target_size"] = target
+        settings.__dict__["chunk_overlap"] = overlap
 
 
 _settings: Settings | None = None
@@ -565,7 +596,15 @@ def _apply_to(settings: Settings, only: set[str] | None = None) -> None:
     if not data:
         return
 
-    pending: list[tuple[str, object]] = []
+    _chunk_clamp_deferred.active = True
+    try:
+        _assign_overlay(settings, data, only)
+    finally:
+        _chunk_clamp_deferred.active = False
+    _clamp_chunk_overlap(settings)
+
+
+def _assign_overlay(settings: Settings, data: dict, only: set[str] | None) -> None:
     for key, value in data.items():
         if only is not None and key not in only:
             continue
@@ -573,20 +612,6 @@ def _apply_to(settings: Settings, only: set[str] | None = None) -> None:
             if key not in _NATIVE_ONLY_KEYS:
                 logger.debug("native config key %r matches no Settings field; ignoring", key)
             continue
-        pending.append((key, value))
-
-    # Two passes, because some fields are checked against each other
-    # (chunk_target_size and chunk_overlap, #916): a pair that is valid
-    # together can fail key by key in the file's order — a smaller target
-    # against the old overlap — and the retry, after the rest has applied,
-    # takes it. Only a key that fails the second pass is reported.
-    retry: list[tuple[str, object]] = []
-    for key, value in pending:
-        try:
-            type(settings).__pydantic_validator__.validate_assignment(settings, key, value)
-        except Exception:
-            retry.append((key, value))
-    for key, value in retry:
         try:
             type(settings).__pydantic_validator__.validate_assignment(settings, key, value)
         except Exception:
