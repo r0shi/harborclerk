@@ -33,9 +33,9 @@ from harbor_clerk.llm.research_prompts import (
 from harbor_clerk.llm.tools import execute_tool
 from harbor_clerk.log_setup import log_safe
 from harbor_clerk.models.chat_message import ChatMessage
+from harbor_clerk.models.chunk import Chunk
 from harbor_clerk.models.conversation import Conversation
 from harbor_clerk.models.document import Document
-from harbor_clerk.models.enums import PipelineStatus
 from harbor_clerk.models.research_state import ResearchState
 from harbor_clerk.search_types import SEMANTIC_UNAVAILABLE_NOTICE
 
@@ -512,21 +512,23 @@ _SWEEP_DOC_LIST_MAX_CHARS = 3000
 
 
 async def _fetch_document_list(user_scope: UserScope | None = None) -> list[dict]:
-    """The titles the sweep strategy's planning prompt lists: distinct, non-blank titles of active documents whose
-    pipeline finished, within the folder scope.
+    """The titles the sweep strategy's planning prompt lists: distinct, non-blank titles of active documents that
+    search can find (at least one chunk), within the folder scope.
 
     A document is ``active``, ``deleted`` (by the user, ``api/routes/documents.py``, or its mail label gone,
     ``mail/document_lifecycle.py``) or ``removed`` (its watched file gone, ``watcher/visibility.py``). This
     read ``"ready"``, which none ever is, so the list was always empty and the sweep planned from the topic
-    summary alone (#921). Only ``pipeline_status`` ready: a document still ingesting, or failed, has no chunks for
-    the planned queries to find. A title listed once: every subject-less message is ``(no subject)``, which sorts
-    first and filled the list. Blank titles are left out before the cap, so they take no slot of it."""
+    summary alone (#921). Only documents with a chunk: search (``hybrid_search``) filters on ``status`` alone, so a
+    document that failed after chunking (entities, embedding, finalize) is still found by keyword, while one still
+    ingesting before its chunks, or failed before them, is found by nothing. A title listed once: every subject-less
+    message is ``(no subject)``, which sorts first and filled the list. Blank titles are left out before the cap, so
+    they take no slot of it."""
     async with async_session_factory() as session:
         query = (
             select(Document.title)
             .where(
                 Document.status == "active",
-                Document.pipeline_status == PipelineStatus.ready,
+                select(Chunk.chunk_id).where(Chunk.doc_id == Document.doc_id).exists(),
                 func.trim(Document.title) != "",
             )
             .distinct()

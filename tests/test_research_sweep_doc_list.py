@@ -1,4 +1,5 @@
-"""The sweep strategy's document list holds the corpus's active, searchable documents, each title once (#921).
+"""The sweep strategy's document list holds the corpus's active documents that search can find, each title once
+(#921).
 
 ``_fetch_document_list`` filtered on ``status == "ready"``, a status no document ever takes (they are ``active``,
 ``deleted`` or ``removed``), so the list was always empty and the sweep planned its queries from the topic summary
@@ -22,8 +23,17 @@ from tests.test_research_engine_scope_threading import (  # noqa: F401 — fixtu
 from tests.test_research_fan_out_progress import _fake_execute_tool
 
 
-async def _documents(db_session, pipeline: dict | None = None, **titles_by_status: list[str]) -> None:
-    """Documents by ``status``, each with ``pipeline_status`` ready unless ``pipeline`` maps its title to another."""
+async def _chunk(db_session, doc_id) -> None:
+    from harbor_clerk.models.chunk import Chunk
+
+    db_session.add(Chunk(doc_id=doc_id, chunk_num=0, chunk_text="text", language="english"))
+
+
+async def _documents(
+    db_session, pipeline: dict | None = None, unchunked: tuple = (), **titles_by_status: list[str]
+) -> None:
+    """Documents by ``status``, each with ``pipeline_status`` ready unless ``pipeline`` maps its title to another, and
+    one chunk unless its title is in ``unchunked``."""
     from harbor_clerk.models.document import Document
     from harbor_clerk.models.enums import PipelineStatus
 
@@ -32,7 +42,11 @@ async def _documents(db_session, pipeline: dict | None = None, **titles_by_statu
         for title in titles:
             n += 1
             stage = (pipeline or {}).get(title, PipelineStatus.ready)
-            db_session.add(Document(title=title, status=status, sha256=bytes([n % 256]) * 32, pipeline_status=stage))
+            doc = Document(title=title, status=status, sha256=bytes([n % 256]) * 32, pipeline_status=stage)
+            db_session.add(doc)
+            await db_session.flush()
+            if title not in unchunked:
+                await _chunk(db_session, doc.doc_id)
     await db_session.commit()
 
 
@@ -60,7 +74,9 @@ async def test_the_sweep_list_keeps_the_folder_scope(
     from harbor_clerk.api.scope import UserScope
     from harbor_clerk.models.document import Document
 
-    folder_a, _folder_b, docs_in_a, _docs_in_b = two_folder_corpus
+    folder_a, _folder_b, docs_in_a, docs_in_b = two_folder_corpus
+    for doc in [*docs_in_a, *docs_in_b]:
+        await _chunk(db_session, doc.doc_id)
     # One of folder A's documents is deleted: in the folder still, not in the list.
     gone = await db_session.get(Document, docs_in_a[1].doc_id)
     gone.status = "deleted"
@@ -76,18 +92,23 @@ async def test_the_sweep_list_holds_each_searchable_title_once(
     mock_research_session_factory,  # noqa: F811
 ):
     """A mailbox's subject-less messages are all ``(no subject)`` and a thread repeats ``Re: X``: listed once each.
-    A document still ingesting, or failed, has no chunks for a planned query to find: not listed. A blank title is
-    not a line."""
+    Search finds a document by its chunks whatever its pipeline state: one that failed after chunking (entities) is
+    listed, one still ingesting before its chunks, or failed before them, is not. A blank title is not a line."""
     from harbor_clerk.models.enums import PipelineStatus
 
     await _documents(
         db_session,
-        pipeline={"Draft still embedding": PipelineStatus.embedding, "Scan that failed": PipelineStatus.error},
+        pipeline={
+            "Mail whose entities failed": PipelineStatus.error,
+            "Draft still extracting": PipelineStatus.extracting,
+            "Scan that failed in OCR": PipelineStatus.error,
+        },
+        unchunked=("Draft still extracting", "Scan that failed in OCR"),
         active=["(no subject)", "(no subject)", "(no subject)", "", "   ", "Re: Lease", "Re: Lease", "Lease"]
-        + ["Draft still embedding", "Scan that failed"],
+        + ["Mail whose entities failed", "Draft still extracting", "Scan that failed in OCR"],
     )
     listed = await research_module._fetch_document_list()
-    assert [d["title"] for d in listed] == ["(no subject)", "Lease", "Re: Lease"]
+    assert [d["title"] for d in listed] == ["(no subject)", "Lease", "Mail whose entities failed", "Re: Lease"]
 
 
 @pytest.mark.asyncio
@@ -120,6 +141,7 @@ async def test_a_sweep_plans_from_the_active_titles(
     await _documents(
         db_session,
         pipeline={"Draft in progress": PipelineStatus.chunking},
+        unchunked=("Draft in progress",),
         active=["Lease agreement", "(no subject)", "Annual report", "(no subject)", "Draft in progress"],
         deleted=["Deleted memo"],
         removed=["Removed invoice"],
