@@ -12,6 +12,7 @@ import os
 import select as select_mod
 import signal
 import threading
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import NamedTuple
@@ -81,6 +82,23 @@ _alarm_live = False
 # the row sits `running` until the reaper notices. main() replaces it with
 # Settings.worker_shutdown_grace_seconds.
 SHUTDOWN_GRACE_SECONDS = 8
+
+# The idle wait's wake-up pipe (#887). _wait_for_notify blocks in select(), and
+# PEP 475 retries a select interrupted by a signal whose handler returns, so a
+# SIGTERM that only set _shutdown was seen at the next poll timeout, up to 30 s
+# later and past both supervisors' 10 s kill. main() makes the write end the
+# process's signal.set_wakeup_fd, and the read end is in the select set:
+# CPython's C-level handler writes a byte for every signal with a Python
+# handler, on whichever thread the kernel delivered it to (a native thread an
+# ML library left behind included, where the main thread's select would never
+# see EINTR), and before any Python code runs, so a signal landing between the
+# loop's _shutdown check and the select leaves its byte for that select.
+# Nothing else in the worker process touches the wakeup fd: asyncio sets it only
+# in add_signal_handler (never called here; it resets the fd to -1 rather than
+# restoring it), and the one event loop the worker runs (_check_sentinel) runs
+# before main() installs it.
+_wakeup_r: int | None = None
+_wakeup_w: int | None = None
 
 
 class _AfmUnavailableJobResult(NamedTuple):
@@ -165,6 +183,44 @@ def _arm_shutdown_deadline() -> None:
     signal.alarm(SHUTDOWN_GRACE_SECONDS)
 
 
+def _install_wakeup_fd() -> int:
+    """Open the wake-up pipe and make it the process's wakeup fd; returns the fd it replaced.
+
+    Main thread only (signal.set_wakeup_fd's rule). Both ends are non-blocking:
+    set_wakeup_fd requires it of the write end, and the drain relies on it for
+    the read end. A full pipe drops the byte silently (warn_on_full_buffer=False):
+    a full pipe already holds a pending wake-up.
+    """
+    global _wakeup_r, _wakeup_w
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
+    os.set_blocking(write_fd, False)
+    _wakeup_r, _wakeup_w = read_fd, write_fd
+    return signal.set_wakeup_fd(write_fd, warn_on_full_buffer=False)
+
+
+def _uninstall_wakeup_fd(previous: int) -> None:
+    """Restore the wakeup fd main() replaced, then close the pipe (in that order, so
+    the C handler never writes to a closed or reused descriptor)."""
+    global _wakeup_r, _wakeup_w
+    signal.set_wakeup_fd(previous)
+    for fd in (_wakeup_r, _wakeup_w):
+        if fd is not None:
+            os.close(fd)
+    _wakeup_r = _wakeup_w = None
+
+
+def _drain_wakeup_pipe() -> None:
+    """Empty the wake-up pipe; a no-op when it is not open."""
+    if _wakeup_r is None:
+        return
+    try:
+        while os.read(_wakeup_r, 512):
+            pass
+    except BlockingIOError:
+        pass  # drained
+
+
 def _handle_signal(signum, frame):
     global _shutdown
     first = not _shutdown
@@ -187,11 +243,28 @@ def _get_listen_connection():
 
 
 def _wait_for_notify(conn, timeout=30):
-    """Block until a NOTIFY arrives or timeout expires."""
-    if select_mod.select([conn], [], [], timeout) != ([], [], []):
-        conn.poll()
-        while conn.notifies:
-            conn.notifies.pop(0)
+    """Block until a NOTIFY arrives, shutdown is requested, or timeout expires.
+
+    Any signal with a Python handler wakes the select through the wakeup fd: the
+    stage alarm's SIGALRM, say. A wake that is not a shutdown is drained and the
+    wait goes on for the time left, rather than returning as if notified.
+    """
+    deadline = time.monotonic() + timeout
+    while not _shutdown:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        wakeup = _wakeup_r
+        readable, _, _ = select_mod.select([conn] if wakeup is None else [conn, wakeup], [], [], remaining)
+        if wakeup is not None and wakeup in readable:
+            _drain_wakeup_pipe()
+        if conn in readable:
+            conn.poll()
+            while conn.notifies:
+                conn.notifies.pop(0)
+            return
+        if not readable:
+            return  # timed out
 
 
 def _afm_retry_delay_seconds(attempt: int) -> int:
@@ -1017,26 +1090,30 @@ def main():
     # Refuse to start if the DB schema doesn't match this binary's embedding config.
     _check_sentinel()
 
-    # Set up graceful shutdown
-    signal.signal(signal.SIGTERM, _handle_signal)
-    signal.signal(signal.SIGINT, _handle_signal)
-
-    # Set up LISTEN connection for instant wakeup
-    listen_conn = _get_listen_connection()
+    # Set up graceful shutdown. The wakeup fd is in place before a handler can fire.
+    previous_wakeup_fd = _install_wakeup_fd()
     try:
-        with listen_conn.cursor() as cur:
-            for q in args.queues:
-                cur.execute(f"LISTEN job_enqueued_{q}")
+        signal.signal(signal.SIGTERM, _handle_signal)
+        signal.signal(signal.SIGINT, _handle_signal)
 
-        while not _shutdown:
-            result = claim_next_job(stages)
-            if result:
-                execute_job(*result)
-            else:
-                _wait_for_notify(listen_conn, timeout=_next_afm_retry_wait_seconds(stages))
+        # Set up LISTEN connection for instant wakeup
+        listen_conn = _get_listen_connection()
+        try:
+            with listen_conn.cursor() as cur:
+                for q in args.queues:
+                    cur.execute(f"LISTEN job_enqueued_{q}")
+
+            while not _shutdown:
+                result = claim_next_job(stages)
+                if result:
+                    execute_job(*result)
+                else:
+                    _wait_for_notify(listen_conn, timeout=_next_afm_retry_wait_seconds(stages))
+        finally:
+            listen_conn.close()
+            logger.info("Worker shut down")
     finally:
-        listen_conn.close()
-        logger.info("Worker shut down")
+        _uninstall_wakeup_fd(previous_wakeup_fd)
 
 
 if __name__ == "__main__":
