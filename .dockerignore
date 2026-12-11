@@ -1,0 +1,7 @@
+# Never in an image's build context. docker/app.Dockerfile copies the whole checkout
+# (`COPY . /app`) to build the wheel, which needs only pyproject.toml, uv.lock, src/,
+# alembic/ and alembic.ini; the other Dockerfiles copy named paths only.
+# The operator's secrets:
+.env
+# Watched folders and scripts/docker-smoke.sh's runs (fixtures, logs):
+data/

@@ -17,10 +17,16 @@ calls two subcommands:
         SMOKE_BUILD    the BUILD_HASH the script gave this stack's `app`; health must echo it
         SMOKE_CREDS    the admin file `prepare` wrote
         SMOKE_WATCH    host directory mounted as /data/watch in the stack
+        SMOKE_STAGING  a directory on the same filesystem, outside the mount, to render fixtures in
         SMOKE_MODEL    the local model Ask and Research use
+        SMOKE_COMPOSE  the stack's `docker compose ...` command, one argument per line (for its logs)
+        SMOKE_HEALTHY_AT  the Docker daemon's clock when the stack first reported healthy
+        SMOKE_LOGS     directory to save the stack's logs in
+        SMOKE_SUMMARY_FILE  where to write the summary JSON instead of printing it
         SSL_CERT_FILE  the stack's Caddy root CA
 
-`run` prints PASS/FAIL lines and always a JSON SUMMARY; it exits 1 on any FAIL
+`run` prints PASS/FAIL lines and a JSON summary (`SUMMARY {...}`, or the file
+docker-smoke.sh prints as the last line of its output); it exits 1 on any FAIL
 and 2 when it refuses to touch the instance on SMOKE_BASE.
 """
 
@@ -34,10 +40,12 @@ import pathlib
 import re
 import secrets
 import string
+import subprocess
 import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from acceptance.fixtures.render import load_groundtruth, materialize
@@ -97,6 +105,9 @@ def model_file_for(model_id: str) -> str:
     model = get_model(model_id)
     if model is None:
         raise SystemExit(f"unknown SMOKE_MODEL {model_id!r}; curated ids: {', '.join(sorted(MODELS))}")
+    if not model.supports_research:
+        usable = sorted(m.id for m in MODELS.values() if m.supports_research)
+        raise SystemExit(f"SMOKE_MODEL {model_id!r} cannot run Research, which the smoke checks; use one of {usable}")
     return model.filename
 
 
@@ -158,6 +169,12 @@ class Run:
     model: str
     gt: dict[str, Any] = field(default_factory=load_groundtruth)
     by_name: dict[str, dict] = field(default_factory=dict)
+    staging: pathlib.Path | None = None
+    compose: list[str] = field(default_factory=list)
+    healthy_at: str = ""
+    logs_dir: pathlib.Path | None = None
+    # Set when the model download did not start: Ask and Research then FAIL at once instead of waiting.
+    model_unavailable: bool = False
 
     @property
     def dest(self) -> pathlib.Path:
@@ -187,7 +204,8 @@ def area_startup(run: Run) -> None:
     hc.login(run.creds[0], run.creds[1])
     check("startup", "login + me", hc.me().get("role") == "admin")
     r = hc.request("POST", f"/api/chat/models/{run.model}/download")
-    check("startup", f"model download started ({run.model})", r.status_code == 202, f"HTTP {r.status_code}")
+    if not check("startup", f"model download started ({run.model})", r.status_code == 202, f"HTTP {r.status_code}"):
+        run.model_unavailable = True
 
 
 def ocr_ran(det: dict[str, Any]) -> bool:
@@ -199,20 +217,32 @@ def ocr_ran(det: dict[str, Any]) -> bool:
     return det.get("needs_ocr") is True and bool(ran)
 
 
-def area_ingest(run: Run) -> None:
-    hc = run.hc
-    fixtures = materialize(run.dest)
+def stage_fixtures(run: Run) -> int:
+    """Render every fixture in the staging directory, then move the folder into the watch root
+    in one rename, so the watcher's discovery and initial scan never see it half-written
+    (acceptance renders before registering the folder for the same reason). Returns how many
+    files the folder's ingest must finalize."""
+    if run.staging is None:
+        raise RuntimeError("no staging directory (SMOKE_STAGING)")
+    staged = run.staging / run.dest.name
+    fixtures = materialize(staged)
     supported = [f for f in fixtures if not f.unsupported]
     # A Tika-extracted document with real headings: the outline must list them (Tika 4 silently drops them, #964).
-    (run.dest / "headings-check.html").write_text(
+    (staged / "headings-check.html").write_text(
         "<!doctype html><html><head><title>Headings check</title></head><body>"
         "<h1>Harbourside Lane operations</h1><p>Overview of the workshop.</p>"
         "<h2>Renewal terms</h2><p>The tenancy renews for three years.</p>"
         "<h2>Insurance</h2><p>Quotes are confirmed each spring.</p></body></html>",
         encoding="utf-8",
     )
-    expected_files = len(supported) + 1
+    os.rename(staged, run.dest)  # same filesystem: atomic, and it fails rather than merge into an existing folder
     print(f"rendered {len(fixtures)} fixtures ({len(supported)} supported) into {run.dest}", flush=True)
+    return len(supported) + 1
+
+
+def area_ingest(run: Run) -> None:
+    hc = run.hc
+    expected_files = stage_fixtures(run)
 
     folder = None
     deadline = time.monotonic() + 180
@@ -387,6 +417,8 @@ def area_mcp(run: Run) -> None:
 
 def area_ask(run: Run) -> None:
     hc = run.hc
+    if _model_unavailable(run, "ask"):
+        return
     hc.wait_for_model_ready(run.model, timeout_s=MODEL_READY_TIMEOUT_S)
     conv = hc.create_conversation("smoke ask")
     try:
@@ -407,8 +439,16 @@ def area_ask(run: Run) -> None:
         hc.delete_conversation(conv)
 
 
+def _model_unavailable(run: Run, area: str) -> bool:
+    if run.model_unavailable:
+        check(area, "skipped: model unavailable", False, f"the {run.model} download did not start")
+    return run.model_unavailable
+
+
 def area_research(run: Run) -> None:
     hc = run.hc
+    if _model_unavailable(run, "research"):
+        return
     hc.wait_for_model_ready(run.model, timeout_s=MODEL_READY_TIMEOUT_S)
     t0 = time.monotonic()
     rid, events = hc.stream_research(
@@ -421,13 +461,94 @@ def area_research(run: Run) -> None:
     last = events[-1] if events else {}
     det = hc.request("GET", f"/api/research/{rid}") if rid else None
     detail = det.json() if det is not None and det.status_code == 200 else {}
-    report = json.dumps(detail)
+    report = detail.get("report") or ""
+    citations = detail.get("citations") or []
+    # The report itself, and a citation of a lease fixture: not a substring of the whole detail,
+    # whose notes list every matched document's title whether or not the report cites it.
+    lease_ids = {d["doc_id"] for n, d in run.names().items() if n.startswith("lease-agreement")}
+    cites_lease = [c for c in citations if c.get("doc_id") in lease_ids or "lease-agreement" in json.dumps(c)]
     check(
         "research",
         "light research completes with a cited report",
-        last.get("type") == "done" and detail.get("status") == "completed" and "lease-agreement" in report,
+        last.get("type") == "done"
+        and detail.get("status") == "completed"
+        and bool(report.strip())
+        and bool(cites_lease),
         f"last={last.get('type')} status={detail.get('status')} after {time.monotonic() - t0:.0f}s, "
-        f"{len(events)} events, {len(report)} bytes",
+        f"{len(events)} events, report {len(report)} chars, {len(citations)} citation(s), "
+        f"{len(cites_lease)} of the lease",
+    )
+
+
+# ── logs ─────────────────────────────────────────────────────────────────────
+
+# A level marker in any case: Caddy's JSON `"level":"error"`, Postgres `FATAL:`/`PANIC:`, uvicorn
+# `ERROR:`, `error:` from a C++ or Go binary; any upper-case level word (Python's and Java's
+# formats); and any traceback. Not every lower-case "error" word: a message may say "no error".
+_ERROR_ANY_CASE = re.compile(
+    r"traceback|\"level\"\s*:\s*\"(?:error|critical|fatal|panic)\"|\b(?:error|critical|fatal|panic)\b\s*:", re.I
+)
+_ERROR_UPPER = re.compile(r"\b(?:ERROR|CRITICAL|FATAL|PANIC)\b")
+
+# The one allowed error line, and only before the stack first reported healthy. Tika has no
+# healthcheck and nothing waits for it, so until its JVM listens, every /api/system/health call
+# (app's own Docker healthcheck, the script's poll) logs this through error_text.public_error.
+# After the stack has reported healthy, a failed Tika probe is a real fault and fails the run.
+_TIKA_NOT_READY = re.compile(r" ERROR harbor_clerk\.api\.routes\.system Tika health check failed \[ref [0-9a-f]{8}\]: ")
+# `docker compose logs --timestamps`: "<service>  | <RFC 3339 time> <message>".
+_COMPOSE_LINE = re.compile(r"^(?P<service>\S+)\s+\|\s(?P<ts>\d{4}-\d\d-\d\dT\S+)\s(?P<msg>.*)$")
+_TS = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)$")
+
+
+def parse_ts(text: str) -> datetime | None:
+    """An RFC 3339 time with up to nanoseconds (Docker's), or None."""
+    m = _TS.match(text.strip())
+    if not m:
+        return None
+    frac = (m.group(2) or "")[:6].ljust(6, "0")
+    zone = "+00:00" if m.group(3) == "Z" else m.group(3)
+    return datetime.fromisoformat(f"{m.group(1)}.{frac}{zone}")
+
+
+def is_error_line(text: str) -> bool:
+    return bool(_ERROR_ANY_CASE.search(text) or _ERROR_UPPER.search(text))
+
+
+def log_errors(logs: str, *, healthy_at: str = "") -> list[str]:
+    """The lines of `docker compose logs --timestamps` output that fail the run."""
+    healthy = parse_ts(healthy_at) if healthy_at else None
+    hits = []
+    for line in logs.splitlines():
+        if not is_error_line(line):
+            continue
+        m = _COMPOSE_LINE.match(line)
+        if m and healthy and m.group("service").startswith("app-") and _TIKA_NOT_READY.search(m.group("msg")):
+            ts = parse_ts(m.group("ts"))
+            if ts is not None and ts < healthy:
+                continue
+        hits.append(line)
+    return hits
+
+
+def area_logs(run: Run) -> None:
+    if not run.compose:
+        raise RuntimeError("no compose command (SMOKE_COMPOSE)")
+    proc = subprocess.run(
+        [*run.compose, "logs", "--no-color", "--timestamps"], capture_output=True, text=True, timeout=600
+    )
+    if run.logs_dir is not None:
+        (run.logs_dir / "compose.log").write_text(proc.stdout + proc.stderr)
+    if proc.returncode != 0:
+        check("logs", "read the stack's logs", False, f"exit {proc.returncode}: {proc.stderr.strip()[-300:]}")
+        return
+    hits = log_errors(proc.stdout, healthy_at=run.healthy_at)
+    for line in hits[:20]:
+        print(f"   {line[:300]}", flush=True)
+    check(
+        "logs",
+        "no Traceback, ERROR, CRITICAL, FATAL or PANIC line in any service's log",
+        not hits,
+        f"{len(hits)} line(s)" if hits else "",
     )
 
 
@@ -441,6 +562,8 @@ AREAS: list[tuple[str, Callable[[Run], None], bool]] = [
     ("ask", area_ask, False),
     ("research", area_research, False),
 ]
+# Run after AREAS whatever happened there, except a refusal: the logs show why an area failed.
+FINAL_AREAS: list[tuple[str, Callable[[Run], None], bool]] = [("logs", area_logs, False)]
 
 
 def run_areas(run: Run, areas: list[tuple[str, Callable[[Run], None], bool]]) -> None:
@@ -458,34 +581,58 @@ def run_areas(run: Run, areas: list[tuple[str, Callable[[Run], None], bool]]) ->
                 return
 
 
-def summary() -> dict[str, Any]:
-    return {"passed": sum(r["ok"] for r in results), "failed": sum(not r["ok"] for r in results), "results": results}
+def summary(code: int) -> dict[str, Any]:
+    return {
+        "passed": sum(r["ok"] for r in results),
+        "failed": sum(not r["ok"] for r in results),
+        "exit": code,
+        "results": results,
+    }
 
 
-def main(run: Run, areas: list[tuple[str, Callable[[Run], None], bool]] = AREAS) -> int:
+def main(
+    run: Run,
+    areas: list[tuple[str, Callable[[Run], None], bool]] = AREAS,
+    final: list[tuple[str, Callable[[Run], None], bool]] = FINAL_AREAS,
+    summary_file: pathlib.Path | None = None,
+) -> int:
+    """Run the areas and return the exit code. The summary is always written: to
+    `summary_file` (docker-smoke.sh prints it as its last line), else as a `SUMMARY` line."""
     code = 1
     try:
         run_areas(run, areas)
+        run_areas(run, final)
         code = 0 if results and all(r["ok"] for r in results) else 1
     except Refused as e:
         check("startup", "this run's own fresh stack answers on the port", False, f"refusing: {e}")
         code = 2
     finally:
-        print("SUMMARY " + json.dumps(summary()), flush=True)
+        line = json.dumps(summary(code))
+        if summary_file is not None:
+            summary_file.write_text(line)
+            print(f"== checks: {sum(r['ok'] for r in results)} passed, {sum(not r['ok'] for r in results)} failed")
+        else:
+            print("SUMMARY " + line, flush=True)
     return code
 
 
 def run_from_env() -> int:
     base = os.environ["SMOKE_BASE"]
+    env = os.environ
     run = Run(
         hc=HarborClerk(base, verify=True, timeout=180),
         base=base,
-        build=os.environ["SMOKE_BUILD"],
-        creds=pathlib.Path(os.environ["SMOKE_CREDS"]).read_text().splitlines(),
-        watch=pathlib.Path(os.environ["SMOKE_WATCH"]),
-        model=os.environ["SMOKE_MODEL"],
+        build=env["SMOKE_BUILD"],
+        creds=pathlib.Path(env["SMOKE_CREDS"]).read_text().splitlines(),
+        watch=pathlib.Path(env["SMOKE_WATCH"]),
+        model=env["SMOKE_MODEL"],
+        staging=pathlib.Path(env["SMOKE_STAGING"]),
+        compose=env["SMOKE_COMPOSE"].splitlines(),
+        healthy_at=env.get("SMOKE_HEALTHY_AT", ""),
+        logs_dir=pathlib.Path(env["SMOKE_LOGS"]) if env.get("SMOKE_LOGS") else None,
     )
-    return main(run)
+    summary_file = env.get("SMOKE_SUMMARY_FILE")
+    return main(run, summary_file=pathlib.Path(summary_file) if summary_file else None)
 
 
 if __name__ == "__main__":
