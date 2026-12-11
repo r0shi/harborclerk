@@ -206,13 +206,19 @@ class FilesystemBackend(StorageBackend):
         """The bucket's directory under the storage base.
 
         A bucket may have several segments (``MINIO_BUCKET=harbor/originals``
-        is a nested directory, as it always was), and a leading or trailing
-        ``/`` is dropped first (``harbor/originals/`` names the same directory;
-        a leading one is under the base, never absolute). What is left must
-        pass `is_safe_key`: no empty interior, ``.`` or ``..`` segment. Raises
-        ValueError for a refused bucket (#853).
+        is a nested directory, as it always was), and a trailing ``/`` is
+        dropped (``harbor/originals/`` names the same directory). A leading
+        ``/`` is refused, not re-rooted: before #853 it named that absolute
+        directory, so reading it under the base instead would look for the
+        stored originals in the wrong place and every read would quietly miss.
+        What is left must pass `is_safe_key`: no empty interior, ``.`` or
+        ``..`` segment. Raises ValueError for a refused bucket (#853).
         """
-        name = bucket.strip("/")
+        if bucket.startswith("/"):
+            raise ValueError(
+                f"storage bucket (MINIO_BUCKET) must be relative to STORAGE_PATH, not absolute: {bucket!r}"
+            )
+        name = bucket.rstrip("/")
         if not is_safe_key(name):
             raise ValueError(f"storage bucket has an empty, '.' or '..' segment: {bucket!r}")
         return self._base / name
