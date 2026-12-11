@@ -98,3 +98,36 @@ async def test_purge_run_spares_a_document_deleted_today_whose_last_change_was_l
     assert resp.status_code == 200, resp.text
     assert resp.json()["purged"] == 0
     assert (await _reloaded(db_session, doc.doc_id)).status == "deleted"
+
+
+async def test_a_round_trip_within_one_flush_leaves_updated_at(db_session):
+    """deleted then active before anything is written: the row's status never changed."""
+    doc = await _stored_document(db_session)
+    doc = await _reloaded(db_session, doc.doc_id)
+    doc.status = "deleted"
+    doc.status = "active"
+    await db_session.commit()
+    assert (await _reloaded(db_session, doc.doc_id)).updated_at == LONG_AGO
+
+
+async def test_a_round_trip_keeps_an_updated_at_set_by_hand_in_between(db_session):
+    """Only the hook's own bump is undone, never a value someone else wrote."""
+    doc = await _stored_document(db_session)
+    doc = await _reloaded(db_session, doc.doc_id)
+    pinned = datetime(2021, 6, 1, tzinfo=UTC)
+    doc.status = "deleted"
+    doc.updated_at = pinned
+    doc.status = "active"
+    await db_session.commit()
+    assert (await _reloaded(db_session, doc.doc_id)).updated_at == pinned
+
+
+async def test_a_change_after_a_round_trip_still_moves_updated_at(db_session):
+    doc = await _stored_document(db_session)
+    doc = await _reloaded(db_session, doc.doc_id)
+    doc.status = "deleted"
+    doc.status = "active"
+    doc.status = "removed"
+    await db_session.commit()
+    after = await _reloaded(db_session, doc.doc_id)
+    assert (after.status, after.updated_at > LONG_AGO) == ("removed", True)

@@ -6,7 +6,7 @@ import uuid
 from pathlib import Path
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import case, select
 
 from harbor_clerk.config import get_settings
 from harbor_clerk.db_sync import get_sync_session
@@ -388,7 +388,11 @@ def run_extract(doc_id: uuid.UUID, *, worker_seq: int | None = None) -> None:
                     doc.title = parsed.subject
                 if parsed.date_sent is not None:
                     doc.created_at = parsed.date_sent
-                    doc.updated_at = parsed.date_sent
+                    # Only while the row is active, judged when the UPDATE runs:
+                    # a deleted or hidden row's updated_at is when that happened
+                    # (the purge reads it, #618), and a DELETE during this
+                    # extract must not slide it back to the send date.
+                    doc.updated_at = case((Document.status == "active", parsed.date_sent), else_=Document.updated_at)
 
         # Email preamble injection: for .eml documents, prepend a key:value
         # header block (From / To / Cc / Subject / Date) to the first page

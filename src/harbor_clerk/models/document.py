@@ -97,14 +97,27 @@ class Document(Base):
         hide/restore) passes through here, so none can skip it. Not a column
         ``onupdate``: that would also move it on every pipeline write and on
         topic assignment, and an email's ``updated_at`` is pinned to its send
-        date until something happens to the row. A new object (constructor
-        kwargs) is left alone; so is a write of the value already loaded. A bulk
-        ``update()`` or raw SQL write of ``status`` bypasses this and must set
-        ``updated_at`` itself.
+        date until something happens to the row. A bulk ``update()`` or raw SQL
+        write of ``status`` bypasses this and must set ``updated_at`` itself.
+
+        Judged against the committed status (attribute history, no SQL): a new
+        object (constructor kwargs) is left alone, a write of the status the row
+        already has is no change, and a write back to it within one flush
+        (``deleted`` then ``active``) undoes this hook's own bump. A status that
+        was never loaded counts as changed.
         """
         state = inspect(self)
-        if state.has_identity:
-            loaded = state.attrs.status.loaded_value
-            if loaded is NO_VALUE or loaded != value:
-                self.updated_at = datetime.now(UTC)
+        if not state.has_identity:
+            return value
+        history = state.attrs.status.history
+        committed = (history.deleted or history.unchanged or [NO_VALUE])[0]
+        if committed is NO_VALUE or committed != value:
+            stamp = datetime.now(UTC)
+            self.updated_at = stamp
+            self._status_bump = stamp
+        elif (stamp := getattr(self, "_status_bump", None)) is not None and self.__dict__.get("updated_at") is stamp:
+            before = state.attrs.updated_at.history.deleted
+            if before:
+                self.updated_at = before[0]
+            self._status_bump = None
         return value
