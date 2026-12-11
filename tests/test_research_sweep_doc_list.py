@@ -47,7 +47,7 @@ async def test_the_sweep_list_holds_the_active_documents_and_not_the_deleted_or_
         deleted=["Deleted memo"],
         removed=["Removed invoice"],
     )
-    listed = await research_module._fetch_document_list(None)
+    listed = await research_module._fetch_document_list()
     assert [d["title"] for d in listed] == ["Annual report", "Lease agreement"]
 
 
@@ -66,7 +66,7 @@ async def test_the_sweep_list_keeps_the_folder_scope(
     gone.status = "deleted"
     await db_session.commit()
 
-    listed = await research_module._fetch_document_list(None, user_scope=UserScope(folder_ids=[folder_a.folder_id]))
+    listed = await research_module._fetch_document_list(user_scope=UserScope(folder_ids=[folder_a.folder_id]))
     assert [d["doc_id"] for d in listed] == [str(docs_in_a[0].doc_id)]
 
 
@@ -78,7 +78,7 @@ async def test_the_sweep_list_is_capped_at_what_the_planning_prompt_shows(
 ):
     monkeypatch.setattr(research_module, "_SWEEP_DOC_LIST_LIMIT", 2)
     await _documents(db_session, active=["C report", "A report", "B report"])
-    listed = await research_module._fetch_document_list(None)
+    listed = await research_module._fetch_document_list()
     assert [d["title"] for d in listed] == ["A report", "B report"]
 
 
@@ -110,3 +110,44 @@ async def test_a_sweep_plans_from_the_active_titles(
     planning_prompt = json.dumps(planning_payload["messages"])
     assert "Documents in corpus" in planning_prompt and "- Lease agreement" in planning_prompt
     assert "Deleted memo" not in planning_prompt and "Removed invoice" not in planning_prompt
+
+
+async def _planning_prompt(monkeypatch, doc_list: list[dict], question: str = "What do the leases say about notice?"):
+    """The messages ``_plan_queries`` sends, with the model call stubbed."""
+    captured: dict = {}
+
+    async def fake_complete(client, url, messages, **_k):
+        captured["messages"] = messages
+        return json.dumps({"queries": ["termination notice period"]})
+
+    monkeypatch.setattr(research_module, "_llm_complete", fake_complete)
+    depth = {"max_queries": 8}
+    await research_module._plan_queries(None, "http://llm", question, None, depth, doc_list)
+    return captured["messages"]
+
+
+def _title_lines(messages: list[dict]) -> list[str]:
+    user = messages[-1]["content"]
+    block = user.split("Documents in corpus:\n", 1)[1].split("\n\nGenerate", 1)[0]
+    return block.split("\n")
+
+
+@pytest.mark.asyncio
+async def test_the_planning_prompt_fits_a_small_context_with_fifty_long_titles(monkeypatch):
+    """Fifty titles of a thousand characters, line breaks inside (a mail subject is third-party text): each is cut,
+    the list is bounded, and the prompt plus the planning answer's budget fits an 8K context."""
+    titles = [{"doc_id": str(i), "title": f"Re: subject {i}\n- injected line " + "x" * 1000} for i in range(50)]
+    messages = await _planning_prompt(monkeypatch, titles)
+    lines = _title_lines(messages)
+    assert all(line.startswith("- Re: subject ") for line in lines), "a line break in a title made a new entry"
+    assert all(len(line) <= research_module._SWEEP_TITLE_MAX_CHARS + 2 for line in lines)
+    assert len("\n".join(lines)) <= research_module._SWEEP_DOC_LIST_MAX_CHARS
+    prompt_tokens = sum(research_module._estimate_tokens(m["content"]) for m in messages)
+    assert prompt_tokens + research_module._MAX_TOKENS_PLANNING <= 8192, prompt_tokens
+
+
+@pytest.mark.asyncio
+async def test_the_planning_prompt_keeps_the_fifty_title_cap(monkeypatch):
+    titles = [{"doc_id": str(i), "title": f"Doc {i:02d}"} for i in range(60)]
+    lines = _title_lines(await _planning_prompt(monkeypatch, titles))
+    assert lines == [f"- Doc {i:02d}" for i in range(50)]

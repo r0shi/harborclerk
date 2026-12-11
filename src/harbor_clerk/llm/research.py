@@ -484,19 +484,21 @@ def _is_plausible_query(q: object) -> bool:
     return len(words) >= 1
 
 
-# How many document titles the sweep strategy's planning prompt lists.
+# How many document titles the sweep strategy's planning prompt lists, how long each may be, and how long the
+# whole list may be. A title is data from the corpus, a mail subject among them (third-party text): bounded, so
+# no title, nor the list, can crowd the question out of a small context (#921).
 _SWEEP_DOC_LIST_LIMIT = 50
+_SWEEP_TITLE_MAX_CHARS = 120
+_SWEEP_DOC_LIST_MAX_CHARS = 3000
 
 
-async def _fetch_document_list(
-    user_id: uuid.UUID | None,
-    user_scope: UserScope | None = None,
-) -> list[dict]:
+async def _fetch_document_list(user_scope: UserScope | None = None) -> list[dict]:
     """The titles the sweep strategy's planning prompt lists: active documents only, within the folder scope.
 
     A document is ``active``, ``deleted`` (by the user, ``api/routes/documents.py``, or its mail label gone,
-    ``mail/document_lifecycle.py``) or ``removed`` (its watched file gone, ``watcher/visibility.py``). This read ``"ready"``, which none ever is, so the list was always empty and the sweep
-    planned from the topic summary alone (#921). Capped at what the prompt shows."""
+    ``mail/document_lifecycle.py``) or ``removed`` (its watched file gone, ``watcher/visibility.py``). This
+    read ``"ready"``, which none ever is, so the list was always empty and the sweep planned from the topic
+    summary alone (#921). Capped at what the prompt shows."""
     async with async_session_factory() as session:
         query = (
             select(Document.doc_id, Document.title)
@@ -574,6 +576,26 @@ def _build_synthesis_messages(user_question: str, notes: str) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 
+def _sweep_title_block(doc_list: list[dict]) -> str:
+    """The planning prompt's list of titles: one line each, whitespace collapsed (a subject's line break would
+    read as another entry), each cut at ``_SWEEP_TITLE_MAX_CHARS``, and whole lines only up to
+    ``_SWEEP_DOC_LIST_MAX_CHARS`` in all."""
+    lines: list[str] = []
+    total = 0
+    for doc in doc_list[:_SWEEP_DOC_LIST_LIMIT]:
+        title = " ".join(str(doc.get("title") or "").split())
+        if not title:
+            continue
+        if len(title) > _SWEEP_TITLE_MAX_CHARS:
+            title = title[: _SWEEP_TITLE_MAX_CHARS - 1].rstrip() + "…"
+        line = f"- {title}"
+        if total + len(line) + 1 > _SWEEP_DOC_LIST_MAX_CHARS:
+            break
+        lines.append(line)
+        total += len(line) + 1
+    return "\n".join(lines)
+
+
 async def _plan_queries(
     client: httpx.AsyncClient,
     url: str,
@@ -588,8 +610,9 @@ async def _plan_queries(
     if topic_hint:
         user_content += f"\n\nCorpus topics:\n{topic_hint}"
     if doc_list:
-        doc_text = "\n".join(f"- {d['title']}" for d in doc_list[:_SWEEP_DOC_LIST_LIMIT])
-        user_content += f"\n\nDocuments in corpus:\n{doc_text}"
+        doc_text = _sweep_title_block(doc_list)
+        if doc_text:
+            user_content += f"\n\nDocuments in corpus:\n{doc_text}"
     # The LLM is the sole query source now (corpus seeding removed); ask it
     # for the full budget — it is a far better generator than the deleted
     # entity-concatenation, and _is_plausible_query still filters junk.
@@ -1559,9 +1582,7 @@ async def research_stream(
                     from harbor_clerk.topics import get_topic_summary
 
                     topic_hint = await get_topic_summary()
-                    doc_list = (
-                        await _fetch_document_list(user_id, user_scope=user_scope) if strategy == "sweep" else None
-                    )
+                    doc_list = await _fetch_document_list(user_scope=user_scope) if strategy == "sweep" else None
 
                     try:
                         call_started = datetime.now(UTC)
