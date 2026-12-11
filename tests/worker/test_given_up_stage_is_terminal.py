@@ -310,18 +310,21 @@ async def test_the_give_up_reason_wins_over_older_error_text(db_session, monkeyp
     assert (doc.pipeline_status, doc.error) == (PipelineStatus.error, GAVE_UP)
 
 
-def wait_until_blocked_or_done(thread: threading.Thread, *, timeout: float = 10.0) -> None:
-    """Return once ``thread`` has finished or some backend waits for a row lock; fail after ``timeout``."""
+def wait_until_blocked_or_done(thread: threading.Thread, blocker_pid: int, *, timeout: float = 10.0) -> None:
+    """Return once ``thread`` has finished or a backend waits for a lock ``blocker_pid`` holds; fail after ``timeout``."""
     deadline = time.monotonic() + timeout
     while thread.is_alive():
         session = get_sync_session()
         try:
-            waiting = session.execute(text("SELECT count(*) FROM pg_locks WHERE NOT granted")).scalar()
+            waiting = session.execute(
+                text("SELECT count(*) FROM pg_stat_activity WHERE :blocker = ANY(pg_blocking_pids(pid))"),
+                {"blocker": blocker_pid},
+            ).scalar()
         finally:
             session.close()
         if waiting:
             return
-        assert time.monotonic() < deadline, "neither finished nor waiting for a lock"
+        assert time.monotonic() < deadline, "neither finished nor waiting for the lock"
         time.sleep(0.05)
 
 
@@ -353,7 +356,8 @@ async def test_a_give_up_committing_during_the_siblings_check_is_not_overwritten
         found = real_check(session, *args, **kwargs)
         assert found is None, "premise: the embed has not given up when entities checks"
         racer.start()
-        wait_until_blocked_or_done(racer)  # unserialised, the give-up commits right here
+        own_pid = session.execute(text("SELECT pg_backend_pid()")).scalar()
+        wait_until_blocked_or_done(racer, own_pid)  # unserialised, the give-up commits right here
         return found
 
     monkeypatch.setattr(pipeline, "_given_up_parallel_job", check_then_give_up)

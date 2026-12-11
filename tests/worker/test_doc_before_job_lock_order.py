@@ -23,15 +23,20 @@ from tests.worker.test_given_up_stage_is_terminal import _doc_in_fan_out, _jobs,
 
 
 def _hold_document(doc_id):
+    """A session holding the document row, and its backend pid."""
     holder = get_sync_session()
     holder.execute(select(Document).where(Document.doc_id == doc_id).with_for_update())
-    return holder
+    return holder, holder.execute(text("SELECT pg_backend_pid()")).scalar()
 
 
-def _a_backend_waits_for_a_lock() -> bool:
+def _blocked_by(pid) -> bool:
     session = get_sync_session()
     try:
-        return bool(session.execute(text("SELECT count(*) FROM pg_locks WHERE NOT granted")).scalar())
+        return bool(
+            session.execute(
+                text("SELECT count(*) FROM pg_stat_activity WHERE :pid = ANY(pg_blocking_pids(pid))"), {"pid": pid}
+            ).scalar()
+        )
     finally:
         session.close()
 
@@ -50,11 +55,11 @@ def _job_rows_are_locked(doc_id) -> bool:
 
 def _waits_holding_no_job_row(doc_id, run) -> bool:
     """Run ``run`` in a thread while the document row is held; whether it waited with a job row locked."""
-    holder = _hold_document(doc_id)
+    holder, holder_pid = _hold_document(doc_id)
     worker = threading.Thread(target=run, daemon=True)
     try:
         worker.start()
-        wait_until_blocked_or_done(worker)
+        wait_until_blocked_or_done(worker, holder_pid)
         assert worker.is_alive(), "premise: the writer waits for the document row"
         locked = _job_rows_are_locked(doc_id)
     finally:
@@ -107,13 +112,13 @@ async def test_a_cancel_locks_the_document_before_the_jobs(db_session):
 @pytest.mark.asyncio
 async def test_a_queue_clear_locks_the_documents_before_the_jobs(client, db_session, admin_user, admin_token):
     doc_id = await _doc_in_fan_out(db_session, "order-clear", embed_status=JobStatus.queued, embed_metrics={})
-    holder = _hold_document(doc_id)
+    holder, holder_pid = _hold_document(doc_id)
     request = asyncio.create_task(client.post("/api/system/clear-queue", headers=auth_header(admin_token)))
     try:
         for _ in range(200):  # up to about 10 s
             await asyncio.sleep(0.05)
             assert not request.done(), "premise: the clear waits for the document row"
-            if _a_backend_waits_for_a_lock():
+            if _blocked_by(holder_pid):
                 break
         else:
             pytest.fail("the clear never waited for the document row")
