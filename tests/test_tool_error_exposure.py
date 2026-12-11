@@ -179,3 +179,46 @@ async def test_an_mcp_tool_keeps_an_authored_permission_error(raising_mcp_tool):
     box["exc"] = PermissionError("Admin access required")
     with pytest.raises(ToolError, match="Admin access required"):
         await mcp.call_tool(name, {})
+
+
+@pytest.mark.asyncio
+async def test_an_api_key_call_that_raises_returns_and_logs_the_reference(
+    db_session, _engine, raising_mcp_tool, caplog
+):
+    """The API-key path, which also writes the request log: the agent's error and the row's status_detail carry
+    the reference, not the exception text."""
+    from mcp.server.fastmcp.exceptions import ToolError
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+    from harbor_clerk.auth import generate_api_key, hash_api_key
+    from harbor_clerk.mcp_server import _mcp_principal, mcp
+    from harbor_clerk.models import ApiKey, ApiRequestLog
+
+    name, box = raising_mcp_tool
+    box["exc"] = FileNotFoundError(2, "No such file or directory", SECRET)
+    api_key = ApiKey(name="test-raises", key_hash=hash_api_key(generate_api_key()))
+    db_session.add(api_key)
+    await db_session.commit()
+    factory = async_sessionmaker(_engine, class_=AsyncSession, expire_on_commit=False)
+
+    token = _mcp_principal.set(Principal(type="api_key", id=api_key.key_id, role="user", key_scope=None))
+    try:
+        with (
+            patch("harbor_clerk.mcp_server.async_session_factory", factory),
+            caplog.at_level(logging.ERROR, logger="harbor_clerk.mcp_server"),
+            pytest.raises(ToolError) as raised,
+        ):
+            await mcp.call_tool(name, {})
+    finally:
+        _mcp_principal.reset(token)
+
+    text = str(raised.value)
+    match = re.fullmatch(rf"Error executing tool {name}: failed \(ref ([0-9a-f]{{8}})\)", text)
+    assert match, text
+    _logged_under(caplog, match.group(1))
+    async with factory() as fresh:
+        row = (
+            await fresh.execute(select(ApiRequestLog).where(ApiRequestLog.api_key_id == api_key.key_id))
+        ).scalar_one()
+    assert row.status == "error" and SECRET not in row.status_detail and match.group(1) in row.status_detail
