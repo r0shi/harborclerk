@@ -935,6 +935,7 @@ async def chat_stream(
             tool_calls_accumulated: list[dict] = []
             text_buffer = ""
             response_started = False  # a line of the response was read: the server had begun to answer (#758)
+            round_finish: str | None = None  # the finish chunk's finish_reason: the response was whole
 
             # Every call of the loop carries the tool definitions: the budget stop above is what ends the search, and
             # the first call of a conversation must carry them whatever its history (the trim leaves room for them,
@@ -1158,6 +1159,7 @@ async def chat_stream(
                             # The usage chunk has no choices at all (an empty array, per the OpenAI spec).
                             choices = chunk.get("choices") or [{}]
                             delta = choices[0].get("delta", {})
+                            round_finish = choices[0].get("finish_reason") or round_finish
                             if chunk.get("usage"):
                                 call_usage = chunk["usage"]
 
@@ -1244,7 +1246,17 @@ async def chat_stream(
                     await client_obj.aclose()
 
             except httpx.TransportError as exc:
-                if response_started:
+                if round_finish is not None:
+                    # The finish chunk had come (stop, length, tool_calls): the response was whole, and the reset
+                    # only closed it before "[DONE]" or during the close. Handled as a finished response, below: a
+                    # complete answer is not labelled incomplete, and finished tool calls run.
+                    logger.info(
+                        "Model server connection lost after the finish chunk (finish_reason=%s): %s (conversation=%s)",
+                        round_finish,
+                        type(exc).__name__,
+                        log_conversation,
+                    )
+                elif response_started:
                     # Lost mid-answer (#758): the server had begun to answer (a line was read: text, reasoning, a
                     # tool call) and was swapped or crashed. It was running, so not the advice to activate a
                     # model. Answer text the user watched arrive is kept, as the forced answer keeps its prefix,
@@ -1263,35 +1275,36 @@ async def chat_stream(
                     assistant_content = text_buffer if text_buffer.strip() and not writing_tool_call else ""
                     lost_mid_answer = exc
                     break
-                # Connect, a timeout, or a reset before the response began: to the caller these are one event,
-                # the server is gone. Anything narrower let a ReadError out of
-                # the generator, so the stream dropped with no error event and no stored message (#690).
-                error_summary = server_unready_message(
-                    "LLM server is not running. Select and activate a model in Settings.", exc=exc
-                )
-                session.add(
-                    ChatMessage(
-                        conversation_id=conversation_id,
-                        role="assistant",
-                        content=f"Error: {error_summary}",
-                        model_id=active_model_id,
+                else:
+                    # Connect, a timeout, or a reset before the response began: to the caller these are one event,
+                    # the server is gone. Anything narrower let a ReadError out of
+                    # the generator, so the stream dropped with no error event and no stored message (#690).
+                    error_summary = server_unready_message(
+                        "LLM server is not running. Select and activate a model in Settings.", exc=exc
                     )
-                )
-                conv = await session.get(Conversation, conversation_id)
-                if conv and conv.title == "New conversation":
-                    conv.title = _generate_title(user_message)
-                await session.commit()
-                yield f"data: {json.dumps({'type': 'error', 'message': error_summary})}\n\n"
-                early_cites = dedupe_citations(citations_accumulated)
-                done_payload: dict = {"type": "done"}
-                if early_cites:
-                    done_payload["rag_context"] = {"citations": early_cites}
-                if conv and conv.title != "New conversation":
-                    done_payload["title"] = conv.title
-                if active_model_id:
-                    done_payload["model_id"] = active_model_id
-                yield f"data: {json.dumps(done_payload)}\n\n"
-                return
+                    session.add(
+                        ChatMessage(
+                            conversation_id=conversation_id,
+                            role="assistant",
+                            content=f"Error: {error_summary}",
+                            model_id=active_model_id,
+                        )
+                    )
+                    conv = await session.get(Conversation, conversation_id)
+                    if conv and conv.title == "New conversation":
+                        conv.title = _generate_title(user_message)
+                    await session.commit()
+                    yield f"data: {json.dumps({'type': 'error', 'message': error_summary})}\n\n"
+                    early_cites = dedupe_citations(citations_accumulated)
+                    done_payload: dict = {"type": "done"}
+                    if early_cites:
+                        done_payload["rag_context"] = {"citations": early_cites}
+                    if conv and conv.title != "New conversation":
+                        done_payload["title"] = conv.title
+                    if active_model_id:
+                        done_payload["model_id"] = active_model_id
+                    yield f"data: {json.dumps(done_payload)}\n\n"
+                    return
 
             if time_exhausted:
                 # Cut mid-generation. Text the user already watched arrive is the answer, or the start of it
@@ -1602,16 +1615,27 @@ async def chat_stream(
                                     log_conversation,
                                 )
                 except httpx.TransportError as exc:
-                    # A swap or a crash mid-answer resets the connection (#690): that is a lost server too, not a
-                    # model that wrote nothing.
-                    server_failure = _transport_failure(exc)
-                    forced_failure = exc
-                    logger.warning(
-                        "Forced final answer failed: the model server %s (%s) (conversation=%s)",
-                        server_failure,
-                        type(exc).__name__,
-                        log_conversation,
-                    )
+                    if finish_reason is not None:
+                        # After the finish chunk: the answer was whole (or cut by the server's context, which
+                        # finish_reason "length" says, below), and the reset only closed the response. Not a failure.
+                        logger.info(
+                            "Model server connection lost after the forced answer's finish chunk (finish_reason=%s): "
+                            "%s (conversation=%s)",
+                            finish_reason,
+                            type(exc).__name__,
+                            log_conversation,
+                        )
+                    else:
+                        # A swap or a crash mid-answer resets the connection (#690): that is a lost server too, not
+                        # a model that wrote nothing.
+                        server_failure = _transport_failure(exc)
+                        forced_failure = exc
+                        logger.warning(
+                            "Forced final answer failed: the model server %s (%s) (conversation=%s)",
+                            server_failure,
+                            type(exc).__name__,
+                            log_conversation,
+                        )
                 if not retry_shorter:
                     break
             if not assistant_content.strip() and reasoning_buffer.strip():

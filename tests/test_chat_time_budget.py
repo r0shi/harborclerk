@@ -880,6 +880,117 @@ async def test_a_reset_during_the_forced_answer_keeps_what_was_streamed_and_fini
     assert "I stopped after" not in text
 
 
+def _finish_chunk(reason: str) -> str:
+    """The chunk that ends a choice: an empty delta and its finish_reason."""
+    return "data: " + json.dumps({"choices": [{"delta": {}, "finish_reason": reason}]})
+
+
+@pytest.mark.parametrize("reason", ["stop", "length"])
+@pytest.mark.asyncio
+async def test_a_reset_after_the_finish_chunk_is_a_whole_answer(
+    db_session, admin_user, chat_session_factory, monkeypatch, reason
+):
+    """The finish chunk had come, and the server reset before "[DONE]" (or while closing): the answer was whole, so
+    it is not labelled incomplete."""
+    conv = await _conversation(db_session, admin_user)
+
+    def reset_after_the_finish(n, i):
+        if i == 1:
+            raise httpx.ReadError("Connection reset by peer")
+
+    client, _ = _mock_client(
+        [[_chunk(content="The Q3 contract is signed."), _finish_chunk(reason), "data: [DONE]"]],
+        on_line=reset_after_the_finish,
+    )
+    events: list = []
+    text, done, _ = await _drive(
+        conv.conversation_id, admin_user, client, _Clock(), monkeypatch, budget=0.0, events_out=events
+    )
+    assert text == "The Q3 contract is signed."
+    assert not [e for e in events if e.get("type") == "error"]
+    stored = await _assistant_messages(db_session, conv.conversation_id)
+    assert len(stored) == 1 and stored[0].content == text and done["message_id"] == str(stored[0].message_id)
+
+
+@pytest.mark.asyncio
+async def test_a_reset_after_a_finished_tool_call_runs_it(db_session, admin_user, chat_session_factory, monkeypatch):
+    """finish_reason "tool_calls" says the call was written whole: it runs, and the next round answers."""
+    conv = await _conversation(db_session, admin_user)
+
+    def reset_after_the_finish(n, i):
+        if n == 0 and i == 1:
+            raise httpx.ReadError("Connection reset by peer")
+
+    client, _ = _mock_client(
+        [
+            [_tool_call_chunk(), _finish_chunk("tool_calls"), "data: [DONE]"],
+            [_chunk(content="The contract runs to 2027."), _finish_chunk("stop"), "data: [DONE]"],
+        ],
+        on_line=reset_after_the_finish,
+    )
+    text, _, tool_calls = await _drive(conv.conversation_id, admin_user, client, _Clock(), monkeypatch, budget=0.0)
+    assert tool_calls == ["search_documents"]
+    assert text == "The contract runs to 2027."
+
+
+@pytest.mark.asyncio
+async def test_a_reset_after_the_forced_answers_finish_chunk_adds_no_lost_note(
+    db_session, admin_user, chat_session_factory, monkeypatch
+):
+    """The forced answer's finish chunk had come: the answer stands with the stopped-early note, not the lost one."""
+    conv = await _conversation(db_session, admin_user)
+    clock = _Clock()
+
+    def advance(n):
+        if n == 0:
+            clock.now = 301.0  # the deadline passes while the tool call streams: the answer will be forced
+
+    def reset_after_the_finish(n, i):
+        if n == 1 and i == 1:
+            raise httpx.ReadError("Connection reset by peer")
+
+    client, _ = _mock_client(
+        [
+            [_tool_call_chunk(), "data: [DONE]"],
+            [_chunk(content="I found the contract."), _finish_chunk("stop"), "data: [DONE]"],
+        ],
+        on_send=advance,
+        on_line=reset_after_the_finish,
+    )
+    text, done, _ = await _drive(conv.conversation_id, admin_user, client, clock, monkeypatch, budget=300.0)
+    assert done["stop_reason"] == "time_budget"
+    assert text.startswith("I found the contract.") and "The model server failed" not in text
+
+
+@pytest.mark.asyncio
+async def test_a_reset_after_a_forced_thought_cut_by_the_context_gives_only_that_lead(
+    db_session, admin_user, chat_session_factory, monkeypatch
+):
+    """finish_reason "length" on a reasoning-only forced answer, then a reset: the thought is shown under the
+    context's lead alone, not stacked with the lost-connection note."""
+    conv = await _conversation(db_session, admin_user)
+    clock = _Clock()
+
+    def advance(n):
+        if n == 0:
+            clock.now = 301.0
+
+    def reset_after_the_finish(n, i):
+        if n == 1 and i == 1:
+            raise httpx.ReadError("Connection reset by peer")
+
+    client, _ = _mock_client(
+        [
+            [_tool_call_chunk(), "data: [DONE]"],
+            [_chunk(reasoning_content="The contract seems to"), _finish_chunk("length"), "data: [DONE]"],
+        ],
+        on_send=advance,
+        on_line=reset_after_the_finish,
+    )
+    text, _, _ = await _drive(conv.conversation_id, admin_user, client, clock, monkeypatch, budget=300.0)
+    assert text == "_The model was still reasoning when its context ran out; what it had:_\n\nThe contract seems to"
+
+
 # ── #742: the forced final answer, when the model thinks, and when it produces nothing ──
 
 
