@@ -27,6 +27,7 @@ from harbor_clerk.api.scope import apply_folder_scope, apply_key_scope, is_human
 from harbor_clerk.api.scope_validation import validate_scope_folders
 from harbor_clerk.config import get_settings
 from harbor_clerk.db import get_session
+from harbor_clerk.error_text import ToolInputError
 from harbor_clerk.models import Chunk, Document
 from harbor_clerk.passage_cap import SnippetCapRefusal, cap_passage_text, cap_text, refuse_filter_past_cap, snippet_cap
 from harbor_clerk.search import find_all, hybrid_search
@@ -245,7 +246,9 @@ async def search(
             job_status=body.job_status,
             job_issue=body.job_issue,
         )
-    except ValueError as exc:
+    except ToolInputError as exc:
+        # The input refused, in words for the caller. Any other ValueError (asyncpg's DataError is one) is not
+        # authored and is not a 422 to echo: it is a server error, logged, not returned (CWE-209).
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
     has_more = body.offset + body.k < result.total_candidates
@@ -405,7 +408,9 @@ async def search_find_all(
             # A capped key's snippet is the chunk's prefix within its max_snippet_chars, as on kb_find_all.
             key_max_snippet_chars=snippet_cap(principal),
         )
-    except ValueError as exc:
+    except ToolInputError as exc:
+        # The input refused, in words for the caller. Any other ValueError (asyncpg's DataError is one) is not
+        # authored and is not a 422 to echo: it is a server error, logged, not returned (CWE-209).
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
     source_context = (

@@ -122,6 +122,18 @@ def public_error(
     return f"{code or error_code(exc)} (ref {ref})"
 
 
+class ToolInputError(ValueError):
+    """A refusal of the caller's input, written for the caller: its message is the point and may be shown.
+
+    Raised where a tool or search function validates what it was asked (an unknown ``sort_by``, a malformed
+    ``metadata_filter`` key, a date that does not parse). The chat tools (``llm/tools.py::execute_tool``), the MCP
+    server (``mcp_server.ScopedFastMCP._run_tool``) and the REST search routes return its message, so a model or
+    an agent can correct its call. Any other ``ValueError`` is not authored and goes through ``public_error``:
+    asyncpg's ``DataError``, for one, is a ``ValueError`` carrying query-argument detail. A ``ValueError``, so a
+    caller that catches that still does.
+    """
+
+
 def message_or_type(exc: BaseException) -> str:
     """The exception's own message, falling back to its type when empty.
 

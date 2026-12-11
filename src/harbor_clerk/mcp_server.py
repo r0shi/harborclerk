@@ -15,7 +15,7 @@ from harbor_clerk.api.scope import is_human, redact_path_tokens
 from harbor_clerk.auth import API_KEY_PREFIXES, decode_token, hash_api_key
 from harbor_clerk.config import get_settings, refresh_cli_access_setting
 from harbor_clerk.db import async_session_factory
-from harbor_clerk.error_text import public_error
+from harbor_clerk.error_text import ToolInputError, public_error
 from harbor_clerk.log_setup import log_safe
 from harbor_clerk.mcp_discriminator import _compute_discriminator_hint
 from harbor_clerk.mcp_lookup_tools import (
@@ -498,8 +498,8 @@ class ScopedFastMCP(FastMCP):
         FastMCP wraps whatever a tool raises as ``ToolError(f"Error executing tool {name}: {e}")``, and the
         server returns that text to the caller, an external agent: a database error carries its statement, an
         OSError its path. Authored failures keep their text: a ``PermissionError`` ("Not authenticated",
-        "Admin access required"), a ``ToolError`` a tool raised itself, and FastMCP's validation of the caller's
-        own arguments. Anything else is a stable code and a reference to the log line with the detail, as the
+        "Admin access required"), a ``ToolInputError`` refusing the caller's input, a ``ToolError`` a tool raised
+        itself, and FastMCP's validation of the caller's own arguments. Anything else is a stable code and a reference to the log line with the detail, as the
         chat tools' results are (``llm/tools.py::execute_tool``)."""
         from mcp.server.fastmcp.exceptions import ToolError
         from pydantic import ValidationError
@@ -508,7 +508,7 @@ class ScopedFastMCP(FastMCP):
             return await super().call_tool(name, arguments)
         except ToolError as exc:
             cause = exc.__cause__
-            if cause is None or isinstance(cause, (PermissionError, ToolError, ValidationError)):
+            if cause is None or isinstance(cause, (PermissionError, ToolInputError, ToolError, ValidationError)):
                 raise
             ref = public_error(cause, what=f"MCP tool {log_safe(name)}", log=logger, traceback=True)
             raise ToolError(f"Error executing tool {name}: {ref}") from cause

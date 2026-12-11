@@ -22,7 +22,8 @@ import uuid
 from typing import TYPE_CHECKING
 
 from harbor_clerk.api.scope import UserScope
-from harbor_clerk.error_text import message_or_type, public_error
+from harbor_clerk.error_text import ToolInputError, message_or_type, public_error
+from harbor_clerk.log_setup import log_safe
 
 if TYPE_CHECKING:
     from harbor_clerk.llm.models import ModelInfo
@@ -896,6 +897,11 @@ async def execute_tool(
         # error_text draws for AuthError and the validation ValueErrors. The
         # dedicated branch exists precisely because these differ from the
         # unexpected exceptions below.
+        return json.dumps({"error": message_or_type(e)})
+    except ToolInputError as e:
+        # A refusal of the call's input, written for the caller (an unknown sort_by, a malformed metadata_filter
+        # key): the model reads it and can correct the call. Any other ValueError is unexpected, below.
+        logger.info("Tool input refused: %s - %s", name, log_safe(message_or_type(e)))
         return json.dumps({"error": message_or_type(e)})
     except Exception as e:
         # Exception text is for the log, not a response (CWE-209, CodeQL alert 1): this string is streamed to the

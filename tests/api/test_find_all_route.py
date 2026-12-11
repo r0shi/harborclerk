@@ -172,8 +172,11 @@ async def test_search_find_all_clamps_max_results(monkeypatch) -> None:
 
 
 async def test_search_find_all_returns_422_for_invalid_filter(monkeypatch) -> None:
+    from harbor_clerk.error_text import ToolInputError
+
     async def fake_find_all(*args, **kwargs):
-        raise ValueError("metadata_filter keys must be exactly 'namespace.key'")
+        # The authored refusal search.py raises (a ToolInputError): only that is a 422 with its text.
+        raise ToolInputError("metadata_filter keys must be exactly 'namespace.key'")
 
     monkeypatch.setattr(search_route, "find_all", fake_find_all)
 
