@@ -24,7 +24,7 @@ from scripts.test_corpora.runner.sweep import (
 
 def _make_client(handler) -> HarborClerkClient:
     transport = httpx.MockTransport(handler)
-    return HarborClerkClient(base_url="https://localhost", transport=transport, verify=False)
+    return HarborClerkClient(base_url="https://localhost", transport=transport)
 
 
 def _manifest(ingest_dir: str = "/tmp/cuad-ingest", doc_count: int = 80) -> CorpusManifest:

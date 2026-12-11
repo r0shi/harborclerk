@@ -200,8 +200,21 @@ public placeholder. Today that means:
 - macOS native app: `https://localhost:8443/t/YOUR_API_KEY`
 - Docker default: `https://localhost/t/YOUR_API_KEY`
 
-The macOS native gateway uses a self-signed certificate by default. The bundled
-CLI shim handles that by default; MCP clients that enforce system trust may
+The macOS native gateway uses a certificate signed by its own local root CA by
+default. The bundled CLI shim handles that without skipping verification: it
+points `HARBOR_CLERK_CA_CERT` at that root
+(`~/Library/Application Support/Harbor Clerk/caddy-data/caddy/pki/authorities/local/root.crt`)
+once the gateway has created it. The CLI verifies against the operating
+system's trust store (the macOS keychain) and adds that root to it, so the same
+shim also reaches a host with a public certificate. With a certificate you supply
+(custom-certificate mode), the shim sets nothing: a public certificate verifies
+as it is, and so does one from a private CA you trust in the keychain, such as
+mkcert's or your company's; otherwise set `HARBOR_CLERK_CA_CERT` to that CA. A
+shim installed before this shows **Re-install** in Preferences. Until it is
+re-installed it keeps working: when no CA is set, the CLI adds the gateway's root
+CA by itself once the file exists, whatever the URL's host, and it ignores the
+`HARBOR_CLERK_INSECURE_SKIP_VERIFY=1` the old shim exports, with a note. MCP
+clients that enforce system trust may
 need a trusted certificate or a public HTTPS URL. Native Preferences also let
 operators set the gateway hostname, choose loopback / all interfaces / a
 detected Tailscale bind address, or point Caddy at certificate and private-key
@@ -225,14 +238,31 @@ Use the CLI for shell-first agent harnesses.
    restart the API service.
 2. Install the CLI shim from the same preferences panel if running the macOS
    native app.
-3. Export connection settings in the shell where the agent runs:
+3. Export connection settings in the shell where the agent runs. With the
+   shim, the gateway URL and its CA are already set:
 
 ```bash
-export HARBOR_CLERK_URL="https://localhost:8443"
 export HARBOR_CLERK_API_KEY="YOUR_API_KEY"
-export HARBOR_CLERK_INSECURE_SKIP_VERIFY=1
 export PATH="$HOME/.local/bin:$PATH"
 ```
+
+Without the shim (Docker Compose, another machine), name the URL and the CA that
+signed its certificate. The CA is added to the operating system's trust store,
+never used instead of it:
+
+```bash
+export HARBOR_CLERK_URL="https://localhost"
+export HARBOR_CLERK_CA_CERT="$PWD/caddy-root.crt"   # docker compose cp gateway:/data/caddy/pki/authorities/local/root.crt ./caddy-root.crt
+export HARBOR_CLERK_API_KEY="YOUR_API_KEY"
+```
+
+The certificate names the gateway's hostname, so `HARBOR_CLERK_URL` must use it.
+The CLI always verifies the certificate: there is no option that skips the check
+(#665). `--insecure` was removed, so a script that passes it now fails with
+"unrecognized arguments"; pass `--ca-cert` (or set `HARBOR_CLERK_CA_CERT`)
+instead. `HARBOR_CLERK_INSECURE_SKIP_VERIFY` is ignored, with a note on every
+call, so if you followed earlier instructions, remove
+`export HARBOR_CLERK_INSECURE_SKIP_VERIFY=1` from your shell profile.
 
 4. Smoke test:
 
@@ -327,6 +357,12 @@ Clerk skill markdown into the local skill directory.
 ChatGPT-style OAuth connectors require a public HTTPS URL and will authorize
 through the browser. Once connected, the cloud model calls Harbor Clerk tools
 and receives retrieved snippets with citations.
+
+An OAuth client's redirect URI must be `https`, or plain `http` to a loopback or
+private-network host (a LAN or Tailscale address, or a `.local`, `.lan`,
+`.internal`, `.home.arpa`, `.ts.net` or single-label name). Plain `http` to a
+public host is refused at registration, and a client registered with one before
+is told to re-register with an `https` URI.
 
 Make the data boundary explicit when helping users set this up:
 

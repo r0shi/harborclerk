@@ -1,6 +1,7 @@
 """Chat and model management API routes."""
 
 import asyncio
+import contextlib
 import json
 import logging
 import uuid
@@ -389,10 +390,11 @@ async def start_model_download(
 
     # Run download in background thread to avoid blocking
     def _download_with_logging():
-        try:
+        # download_model logs a failed download itself, once, with its traceback, under the reference the
+        # progress stream shows (public_error); the only errors it raises without logging are the unknown-model
+        # and already-downloading refusals this route has just checked for.
+        with contextlib.suppress(Exception):
             download_model(model_id)
-        except Exception:
-            logger.exception("Background model download failed for %s", model_id)
 
     asyncio.get_running_loop().run_in_executor(None, _download_with_logging)
 

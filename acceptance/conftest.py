@@ -69,7 +69,7 @@ def cfg() -> AcceptanceConfig:
 
 @pytest.fixture(scope="session")
 def admin(cfg: AcceptanceConfig) -> Iterator[HarborClerk]:
-    client = HarborClerk(cfg.api_base, verify=not cfg.insecure)
+    client = HarborClerk(cfg.api_base, verify=cfg.verify)
     health = client.health()
     if health.get("status") != "healthy":
         pytest.fail(f"instance at {cfg.api_base} is not healthy: {health}")
@@ -337,7 +337,13 @@ class CliAccess:
     def probe(self) -> int:
         """Exit code of a minimal CLI search; also makes the API re-read the gate."""
         return self._runner(
-            self._cfg.api_base, self._raw_key, "search", "probe", "-k", "1", insecure=self._cfg.insecure
+            self._cfg.api_base,
+            self._raw_key,
+            "search",
+            "probe",
+            "-k",
+            "1",
+            ca_cert=self._cfg.ca_cert,
         ).code
 
     @property
@@ -412,10 +418,10 @@ def mcp(cfg: AcceptanceConfig):
     class _Factory:
         @staticmethod
         def bearer(raw_key: str) -> McpSession:
-            return McpSession.bearer(cfg.api_base, raw_key)
+            return McpSession.bearer(cfg.api_base, raw_key, verify=cfg.verify)
 
         @staticmethod
         def url_token(raw_key: str) -> McpSession:
-            return McpSession.url_token(cfg.api_base, raw_key)
+            return McpSession.url_token(cfg.api_base, raw_key, verify=cfg.verify)
 
     return _Factory()

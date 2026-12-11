@@ -32,7 +32,8 @@ from harbor_clerk.config import get_settings, sync_native_config
 from harbor_clerk.db import get_session
 from harbor_clerk.document_failure import explain_failure
 from harbor_clerk.embedding_coverage import embedding_coverage_counts
-from harbor_clerk.error_text import HEALTH_DETAIL_LIMIT, describe_error
+from harbor_clerk.error_text import error_ref, public_error
+from harbor_clerk.log_setup import log_safe
 from harbor_clerk.models import (
     Chunk,
     Document,
@@ -275,7 +276,9 @@ async def _probe_embedder(embedder_url: str) -> None:
                     ok = isinstance(embeddings, list) and len(embeddings) == 1 and bool(embeddings[0])
                     failure = None if ok else "/embed returned no vector"
     except Exception as e:
-        failure = describe_error(e, max_detail=HEALTH_DETAIL_LIMIT)
+        # Logged by public_error under the reference the status quotes.
+        embedder_evidence.record_failure(public_error(e, what="Embedder health check", log=logger))
+        return
     if failure is None:
         embedder_evidence.record_success()
         return
@@ -296,8 +299,7 @@ async def health_check(
         result.scalar()
         checks["postgres"] = "ok"
     except Exception as e:
-        logger.error("Postgres health check failed: %s", describe_error(e))
-        checks["postgres"] = f"error: {describe_error(e, max_detail=HEALTH_DETAIL_LIMIT)}"
+        checks["postgres"] = f"error: {public_error(e, what='Postgres health check', log=logger)}"
 
     # Storage
     try:
@@ -305,8 +307,7 @@ async def health_check(
         storage.bucket_exists("originals")
         checks["storage"] = "ok"
     except Exception as e:
-        logger.error("Storage health check failed: %s", describe_error(e))
-        checks["storage"] = f"error: {describe_error(e, max_detail=HEALTH_DETAIL_LIMIT)}"
+        checks["storage"] = f"error: {public_error(e, what='Storage health check', log=logger)}"
 
     settings = get_settings()
 
@@ -316,8 +317,7 @@ async def health_check(
             r = await client.get(f"{settings.tika_url}/tika", timeout=5)
             checks["tika"] = "ok" if r.status_code == 200 else f"error: HTTP {r.status_code}"
     except Exception as e:
-        logger.error("Tika health check failed: %s", describe_error(e))
-        checks["tika"] = f"error: {describe_error(e, max_detail=HEALTH_DETAIL_LIMIT)}"
+        checks["tika"] = f"error: {public_error(e, what='Tika health check', log=logger)}"
 
     # Embedder: the last known verdict; old evidence waits briefly for a probe (_embedder_check)
     notes: dict[str, str] = {}
@@ -332,8 +332,7 @@ async def health_check(
                 r = await client.get(f"{settings.reranker_url}/health", timeout=5)
                 checks["reranker"] = "ok" if r.status_code == 200 else f"error: HTTP {r.status_code}"
         except Exception as e:
-            logger.error("Reranker health check failed: %s", describe_error(e))
-            checks["reranker"] = f"error: {describe_error(e, max_detail=HEALTH_DETAIL_LIMIT)}"
+            checks["reranker"] = f"error: {public_error(e, what='Reranker health check', log=logger)}"
     else:
         checks["reranker"] = "disabled"
 
@@ -350,8 +349,9 @@ async def health_check(
                 await writer.wait_closed()
                 checks["local_https_gateway"] = "ok"
             except Exception as e:
-                logger.error("Local HTTPS gateway health check failed: %s", describe_error(e))
-                checks["local_https_gateway"] = f"error: {describe_error(e, max_detail=HEALTH_DETAIL_LIMIT)}"
+                checks["local_https_gateway"] = (
+                    f"error: {public_error(e, what='Local HTTPS gateway health check', log=logger)}"
+                )
 
     from harbor_clerk.api.app import BUILD_HASH, build_version
 
@@ -992,8 +992,7 @@ async def system_stats(
             "dead_tuples": int(dead_tuples),
         }
     except Exception as e:
-        logger.error("Failed to collect Postgres stats: %s", describe_error(e))
-        result["postgres"] = {"error": describe_error(e)}
+        result["postgres"] = {"error": public_error(e, what="Collecting Postgres stats", log=logger)}
 
     # ── Embedding coverage (active documents) ──
     # Chunks without a vector are invisible to semantic search. After #685 the
@@ -1002,8 +1001,7 @@ async def system_stats(
     try:
         result["embeddings"] = await embedding_coverage_counts(session)
     except Exception as e:
-        logger.error("Failed to collect embedding coverage: %s", describe_error(e))
-        result["embeddings"] = {"error": describe_error(e)}
+        result["embeddings"] = {"error": public_error(e, what="Collecting embedding coverage", log=logger)}
 
     # ── Queue stats (from ingestion_jobs table) ──
     try:
@@ -1038,8 +1036,7 @@ async def system_stats(
                 queue_stats[stat_key] += int(count)
         result["queues"] = queue_stats
     except Exception as e:
-        logger.error("Failed to collect queue stats: %s", describe_error(e))
-        result["queues"] = {"error": describe_error(e)}
+        result["queues"] = {"error": public_error(e, what="Collecting queue stats", log=logger)}
 
     # ── Storage stats ──
     try:
@@ -1052,8 +1049,7 @@ async def system_stats(
             "total_size_mb": round(total_size / (1024 * 1024), 1),
         }
     except Exception as e:
-        logger.error("Failed to collect storage stats: %s", describe_error(e))
-        result["storage"] = {"error": describe_error(e)}
+        result["storage"] = {"error": public_error(e, what="Collecting storage stats", log=logger)}
 
     return result
 
@@ -1089,8 +1085,8 @@ async def purge_run(
                 logger.warning(
                     "Failed to delete object %s/%s: %s",
                     doc.original_bucket,
-                    doc.original_object_key,
-                    e,
+                    log_safe(doc.original_object_key),
+                    log_safe(e),
                 )
 
         # Cascade delete child rows (FK cascades handle most, but explicit for clarity)
@@ -1325,7 +1321,12 @@ async def run_migrations(
                 audit["version"] = stop.version
         if proc.returncode != 0:
             audit.update(outcome="error", version=await _schema_version(session))
-            raise HTTPException(status_code=500, detail=f"Migration failed: {(stderr or '')[-500:]}")
+            # alembic's stderr is a traceback: it goes to the log, and the response quotes where.
+            ref = error_ref()
+            logger.error("Migration failed [ref %s]; alembic's output:\n%s", ref, (stderr or "")[-4000:])
+            raise HTTPException(
+                status_code=500, detail=f"Migration failed (ref {ref}); alembic's output is in the server log."
+            )
 
         version = await _schema_version(session)
         audit.update(outcome="ok", version=version)
@@ -1417,8 +1418,8 @@ async def _stop_alembic(proc: subprocess.Popen, session_name: str) -> _Stopped:
             exited = await wait_for_exit(db, session_name, seconds=MIGRATION_CANCEL_WAIT_SECONDS)
             version = await _schema_version(db)
     except Exception as exc:
-        logger.exception("Could not cancel the migration run %s", session_name)
-        return _Stopped(error=describe_error(exc))
+        what = f"Cancelling the migration run {session_name}"
+        return _Stopped(error=public_error(exc, what=what, log=logger, traceback=True))
     finally:
         if engine is not None:
             await engine.dispose()
@@ -1448,7 +1449,7 @@ def _timeout_detail(stop: _Stopped) -> str:
     if stop.error is not None:
         return (
             f"{prefix}; it was killed, but cancelling its database session could not be confirmed "
-            f"({stop.error}). A search may wait until it ends. Restart the app (or the API container) to finish the migration at startup."
+            f"({stop.error}; the server log has the detail). A search may wait until it ends. Restart the app (or the API container) to finish the migration at startup."
         )
     still = "" if stop.exited else " (still stopping)"
     if stop.queued:
@@ -1919,7 +1920,7 @@ async def delete_all_documents(
             try:
                 storage.remove_object("originals", obj["key"])
             except Exception as e:
-                logger.warning("Failed to delete storage object %s: %s", obj["key"], e)
+                logger.warning("Failed to delete storage object %s: %s", log_safe(obj["key"]), log_safe(e))
     except Exception as e:
         logger.warning("Failed to list storage objects for deletion: %s", e)
 

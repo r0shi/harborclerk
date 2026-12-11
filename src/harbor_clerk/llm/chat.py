@@ -21,6 +21,7 @@ from harbor_clerk.llm.citations import dedupe_citations, extract_citations_from_
 from harbor_clerk.llm.health import report_llm_error, report_llm_success, server_unready_message
 from harbor_clerk.llm.models import context_budget, get_model
 from harbor_clerk.llm.tools import execute_tool, get_chat_tools, summarize_tool_result
+from harbor_clerk.log_setup import log_safe
 from harbor_clerk.models.chat_message import ChatMessage
 from harbor_clerk.models.conversation import Conversation
 
@@ -739,6 +740,9 @@ async def chat_stream(
     (the DI session closes when the endpoint returns, before the SSE generator
     has finished streaming).
     """
+    # The id as every log line below names it: the route parses a UUID, but a caller's value is
+    # escaped where it is logged rather than trusted to be one (CWE-117).
+    log_conversation = log_safe(conversation_id)
     # Pick up model changes that happened outside this process (typically
     # the menubar Preferences window writing config.json directly). Without
     # this, chat would stream against whatever model the API server cached
@@ -813,7 +817,7 @@ async def chat_stream(
                 "the %d-message window, or results that do not answer their call (conversation=%s)",
                 len(window) - len(whole),
                 settings.max_history_messages,
-                conversation_id,
+                log_conversation,
             )
         messages: list[dict] = [{"role": "system", "content": system_content}, *whole]
 
@@ -891,7 +895,7 @@ async def chat_stream(
                     prompt_tokens_last if prompt_tokens_last is not None else "estimate",
                     estimate_ratio,
                     prose_ratio,
-                    conversation_id,
+                    log_conversation,
                 )
                 break
             if deadline is not None and _round > 0 and _now() >= deadline:
@@ -900,7 +904,7 @@ async def chat_stream(
                     "Time budget of %.0fs spent after %d tool rounds, forcing text response (conversation=%s)",
                     time_budget,
                     _round,
-                    conversation_id,
+                    log_conversation,
                 )
                 break
 
@@ -969,7 +973,7 @@ async def chat_stream(
                                 counted,
                                 sent_estimate,
                                 _ESTIMATE_RATIO_MIN,
-                                conversation_id,
+                                log_conversation,
                             )
                             counted = None
                         if is_context_overflow and counted and not sent_tool_bearing:
@@ -1004,7 +1008,7 @@ async def chat_stream(
                                 _round + 1,
                                 counted if counted else "unknown",
                                 sent_estimate,
-                                conversation_id,
+                                log_conversation,
                             )
                             budget_exhausted = True
                             break
@@ -1035,7 +1039,7 @@ async def chat_stream(
                                     server_context if server_context else "unknown",
                                     len(shorter),
                                     len(messages),
-                                    conversation_id,
+                                    log_conversation,
                                 )
                                 messages = shorter
                                 overflow_retried = True
@@ -1181,7 +1185,7 @@ async def chat_stream(
                                     counted,
                                     sent_estimate,
                                     _ESTIMATE_RATIO_MIN,
-                                    conversation_id,
+                                    log_conversation,
                                 )
                                 prompt_tokens_last, counted_upto = None, 0
                             else:
@@ -1198,7 +1202,7 @@ async def chat_stream(
                                         prose_now if prose_now is not None else float("nan"),
                                         _prose_ratio(active_model_id),
                                         active_model_id,
-                                        conversation_id,
+                                        log_conversation,
                                     )
                                 elif prompt_tokens_last is not None:
                                     # The increment over the last counted prompt of this turn: the tool result and
@@ -1251,7 +1255,7 @@ async def chat_stream(
                     "Time budget of %.0fs spent during tool round %d, stopping the search (conversation=%s)",
                     time_budget,
                     _round + 1,
-                    conversation_id,
+                    log_conversation,
                 )
                 if text_buffer.strip() and not (
                     tool_calls_accumulated and tool_calls_accumulated[0]["function"]["name"]
@@ -1342,7 +1346,7 @@ async def chat_stream(
                 "context_budget": "context budget",
                 "tool_rounds": f"{_MAX_TOOL_ROUNDS} tool rounds",
             }[stop_reason]
-            logger.info("Forcing final text response after %s (conversation=%s)", reason, conversation_id)
+            logger.info("Forcing final text response after %s (conversation=%s)", reason, log_conversation)
             # The forced answer is bounded too, or the bound is not one. Both inner clocks start from the model's
             # tokens, not from the request: the prompt is re-read in full first (no tools this time, so the prompt
             # cache misses), and on a full context that read is minutes on a slow model, in silence. A keepalive
@@ -1445,7 +1449,7 @@ async def chat_stream(
                                         forced_estimate,
                                         server_context if server_context else "unknown",
                                         retried_estimate,
-                                        conversation_id,
+                                        log_conversation,
                                     )
                                     forced_messages = shorter
                                     forced_estimate = retried_estimate
@@ -1455,8 +1459,8 @@ async def chat_stream(
                                 logger.warning(
                                     "Forced final answer failed: %s %s (conversation=%s)",
                                     server_failure,
-                                    detail[:500],
-                                    conversation_id,
+                                    log_safe(detail[:500]),
+                                    log_conversation,
                                 )
                         else:
                             last_sent = _now()
@@ -1528,7 +1532,7 @@ async def chat_stream(
                                 logger.info(
                                     "Final answer cut after %.0fs of grace (conversation=%s)",
                                     _FINAL_ANSWER_GRACE_SECONDS,
-                                    conversation_id,
+                                    log_conversation,
                                 )
                             elif cut == "thinking":
                                 logger.info(
@@ -1536,7 +1540,7 @@ async def chat_stream(
                                     "reasoning (conversation=%s)",
                                     _FINAL_ANSWER_THINKING_SECONDS,
                                     len(reasoning_buffer),
-                                    conversation_id,
+                                    log_conversation,
                                 )
                             elif cut == "outer":
                                 logger.info(
@@ -1548,7 +1552,7 @@ async def chat_stream(
                                     _PREFILL_TOKENS_PER_SECOND,
                                     len(assistant_content),
                                     len(reasoning_buffer),
-                                    conversation_id,
+                                    log_conversation,
                                 )
                 except httpx.TransportError as exc:
                     # A swap or a crash mid-answer resets the connection (#690): that is a lost server too, not a
@@ -1563,7 +1567,7 @@ async def chat_stream(
                         "Forced final answer failed: the model server %s (%s) (conversation=%s)",
                         server_failure,
                         type(exc).__name__,
-                        conversation_id,
+                        log_conversation,
                     )
                 if not retry_shorter:
                     break
@@ -1581,7 +1585,7 @@ async def chat_stream(
                     len(reasoning_buffer),
                     finish_reason,
                     cut,
-                    conversation_id,
+                    log_conversation,
                 )
                 if cut is not None:
                     assistant_content = _cut_thought_answer(reasoning_buffer, "time")

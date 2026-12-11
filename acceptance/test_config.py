@@ -156,7 +156,7 @@ def test_config_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
     assert cfg.api_base == "http://localhost:8100"  # trailing slash stripped
     assert cfg.folder_path == tmp_path.resolve() / "hc-acceptance-abc123"
     assert cfg.folder_path_in_instance == str(cfg.folder_path)
-    assert not cfg.wipe and not cfg.disposable and not cfg.insecure and not cfg.keep
+    assert not cfg.wipe and not cfg.disposable and not cfg.keep and cfg.ca_cert is None
     assert cfg.ingest_timeout_s == 900 and cfg.ask_timeout_s == 300
 
 
@@ -167,7 +167,6 @@ def test_folder_path_in_instance_maps_to_the_container_side(tmp_path: Path) -> N
         password="x",
         folder_root=tmp_path,
         folder_root_in_instance="/data/watch",
-        insecure=True,
         disposable=False,
         wipe=False,
         keep=False,
@@ -180,3 +179,120 @@ def test_folder_path_in_instance_maps_to_the_container_side(tmp_path: Path) -> N
     )
     assert cfg.folder_path == tmp_path / "hc-acceptance-abc123"
     assert cfg.folder_path_in_instance == "/data/watch/hc-acceptance-abc123"
+
+
+# ── TLS (#665): always verified; HC_CA_CERT adds the instance's CA, and HC_INSECURE is retired ──
+
+
+def _tls_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, api_base: str, **values: str) -> None:
+    _env(
+        monkeypatch,
+        HC_API_BASE=api_base,
+        HC_USERNAME="a@b.c",
+        HC_PASSWORD="x",
+        HC_ACCEPTANCE_FOLDER_ROOT=str(tmp_path),
+        **values,
+    )
+
+
+@pytest.mark.parametrize("api_base", ["https://localhost:8443", "https://mini.local:8443"])
+def test_the_retired_insecure_switch_fails_the_run_with_what_to_set(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, api_base: str
+) -> None:
+    _tls_env(monkeypatch, tmp_path, api_base, HC_INSECURE="1")
+    with pytest.raises(pytest.fail.Exception, match="HC_INSECURE is no longer supported.*HC_CA_CERT"):
+        config.load_config()
+
+
+def test_ca_cert_verifies_against_that_ca(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import ssl
+
+    import certifi
+
+    _tls_env(monkeypatch, tmp_path, "https://mini.local:8443", HC_CA_CERT=certifi.where())
+    cfg = config.load_config()
+    assert cfg.ca_cert == Path(certifi.where())
+    assert isinstance(cfg.verify, ssl.SSLContext) and cfg.verify.verify_mode == ssl.CERT_REQUIRED
+
+
+def test_a_ca_adds_to_the_default_trust(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """HC_CA_CERT is trusted on top of the default trust, never instead of it."""
+    import certifi
+    import httpx
+
+    one_root = tmp_path / "one-root.pem"  # a CA-only context would hold this one root and nothing else
+    one_root.write_text(certifi.contents().split("-----END CERTIFICATE-----")[0] + "-----END CERTIFICATE-----\n")
+    _tls_env(monkeypatch, tmp_path, "https://mini.local:8443", HC_CA_CERT=str(one_root))
+    default = httpx.create_ssl_context().cert_store_stats()["x509_ca"]
+    assert default > 1
+    assert config.load_config().verify.cert_store_stats()["x509_ca"] == default
+
+
+def test_mcp_sessions_get_the_suites_verify(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """HC_CA_CERT reaches the MCP connection, not only the REST clients."""
+    import ssl
+    import types
+
+    import certifi
+    import httpx
+
+    from acceptance import conftest, hc_client
+    from acceptance.hc_client import McpSession
+
+    _tls_env(monkeypatch, tmp_path, "https://localhost:8443", HC_CA_CERT=certifi.where())
+    cfg = config.load_config()
+    factory = conftest.mcp.__wrapped__(cfg)
+    built: list[dict] = []
+
+    def _recording_client(*args, **kwargs):
+        built.append(kwargs)
+        return httpx.AsyncClient(*args, **kwargs)
+
+    monkeypatch.setattr(hc_client, "httpx", types.SimpleNamespace(AsyncClient=_recording_client, Timeout=httpx.Timeout))
+    for session in (factory.bearer("hc_x"), factory.url_token("hc_x")):
+        assert isinstance(session, McpSession)
+        session._connect()  # the installed mcp takes the client this builds (streamable_http_client)
+        assert built and isinstance(built[-1]["verify"], ssl.SSLContext), built
+        built.clear()
+
+
+def test_a_ca_cert_that_does_not_load_fails(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _tls_env(monkeypatch, tmp_path, "https://mini.local:8443", HC_CA_CERT=str(tmp_path / "missing.pem"))
+    with pytest.raises(pytest.fail.Exception, match="TLS settings refused"):
+        config.load_config()
+
+
+@pytest.mark.parametrize("api_base", ["https://mini.local:8443", "https://localhost:8443"])
+def test_without_a_ca_the_default_trust_verifies(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, api_base: str
+) -> None:
+    _tls_env(monkeypatch, tmp_path, api_base)
+    assert config.load_config().verify is True
+
+
+def test_report_tools_verify_with_the_same_ca(monkeypatch: pytest.MonkeyPatch) -> None:
+    """report.py --probe / --verify-clean build their client from HC_CA_CERT too, never unverified."""
+    import ssl
+
+    import certifi
+
+    _env(monkeypatch)
+    assert config.tls_verify_from_env() is True
+    _env(monkeypatch, HC_CA_CERT=certifi.where(), HC_INSECURE="1")
+    assert isinstance(config.tls_verify_from_env(), ssl.SSLContext)
+
+
+def test_the_cli_subprocess_gets_the_ca_cert(tmp_path: Path) -> None:
+    from acceptance import access
+
+    env = access.cli_env("https://mini.local:8443", "hc_new", ca_cert=tmp_path / "root.crt")
+    assert env["HARBOR_CLERK_CA_CERT"] == str(tmp_path / "root.crt")
+    assert "HARBOR_CLERK_INSECURE_SKIP_VERIFY" not in env
+
+
+@pytest.mark.parametrize("value", ["0", "false", "no", ""])
+def test_the_retired_insecure_switch_only_fails_the_run_when_true(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: str
+) -> None:
+    _tls_env(monkeypatch, tmp_path, "https://localhost:8443", HC_INSECURE=value)
+    assert config.load_config().verify is True

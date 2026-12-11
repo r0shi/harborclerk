@@ -12,6 +12,7 @@ complete). Every wait here is bounded.
 
 import asyncio
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -226,11 +227,21 @@ async def test_success_returns_the_schema_version_and_audits(client, admin_token
     assert rows == [(admin_id, {"outcome": "ok", "version": _version()})]
 
 
-async def test_alembic_failure_is_a_500_with_its_stderr(client, admin_token, db_session, monkeypatch):
+async def test_alembic_failure_is_a_500_that_logs_its_stderr(client, admin_token, db_session, monkeypatch, caplog):
+    """alembic's stderr is a traceback: it goes to the log under the reference the 500 quotes, not into
+    the response (CWE-209), though the route is admin-only."""
+    import logging
+
     started = _fake(monkeypatch, returncode=1, stderr="Traceback ... boom")
-    resp = await client.post("/api/system/run-migrations", headers=auth_header(admin_token))
+    with caplog.at_level(logging.ERROR, logger="harbor_clerk.api.routes.system"):
+        resp = await client.post("/api/system/run-migrations", headers=auth_header(admin_token))
     assert resp.status_code == 500
-    assert "boom" in resp.json()["detail"]
+    detail = resp.json()["detail"]
+    assert "boom" not in detail and "Traceback" not in detail, detail
+    match = re.fullmatch(r"Migration failed \(ref ([0-9a-f]{8})\); alembic's output is in the server log\.", detail)
+    assert match, detail
+    logged = [r.getMessage() for r in caplog.records if match.group(1) in r.getMessage()]
+    assert logged and "Traceback ... boom" in logged[0], logged
     assert not started[0].killed
     assert await _audits(db_session) == [{"outcome": "error", "version": _version()}]
 
@@ -389,7 +400,10 @@ async def test_timeout_still_answers_when_the_cancel_fails(client, admin_token, 
     resp = await client.post("/api/system/run-migrations", headers=auth_header(admin_token))
     assert resp.status_code == 504
     detail = resp.json()["detail"]
-    assert "could not be confirmed" in detail and "database unreachable" in detail, detail
+    assert "could not be confirmed" in detail, detail
+    # The cause is in the log, under the reference the detail quotes; not in the response (CWE-209).
+    assert "database unreachable" not in detail, detail
+    assert re.search(r"\(failed \(ref [0-9a-f]{8}\); the server log has the detail\)", detail), detail
     assert started[0].killed
     assert await _audits(db_session) == [{"outcome": "timeout", "version": "unknown"}]
 

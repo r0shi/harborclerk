@@ -175,7 +175,6 @@ def _patch_client_transport(asgi_app):
             transport=transport,
             base_url=config.url,
             timeout=httpx.Timeout(30.0, connect=10.0),
-            verify=not config.insecure,
             headers=self_inner._http.headers,
         )
 

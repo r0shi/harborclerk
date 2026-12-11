@@ -35,7 +35,21 @@ final class CliShimInstaller {
 
     /// Read the shim (if any) and determine its relationship to the current bundle.
     static func currentStatus() -> CliShimStatus {
-        let url = shimPath
+        status(
+            ofShimAt: shimPath,
+            currentBundle: Bundle.main.resourceURL!.path,
+            currentDefaultURL: AppSettings.shared.localMCPBaseURL,
+            gatewayRootCA: currentGatewayRootCA()
+        )
+    }
+
+    /// The status of the script at `url` against what `install()` would write for these settings.
+    static func status(
+        ofShimAt url: URL,
+        currentBundle: String,
+        currentDefaultURL: String,
+        gatewayRootCA: String?
+    ) -> CliShimStatus {
         guard FileManager.default.fileExists(atPath: url.path) else {
             return .notInstalled
         }
@@ -60,16 +74,21 @@ final class CliShimInstaller {
             .dropFirst("BUNDLE_RESOURCES=".count)
             .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
 
-        let currentBundle = Bundle.main.resourceURL!.path
-        let currentDefaultURL = AppSettings.shared.localMCPBaseURL
-
         // Detect "stale URL": the shim's baked-in URL no longer matches the
         // configured local HTTPS gateway. Older shims had no URL line at all
         // or used the direct HTTP API port — treat them as outdated so the
         // user gets prompted to re-install.
         let embeddedDefaultURL = extractEmbeddedDefaultURL(from: contents)
 
-        if embeddedBundle == currentBundle && embeddedDefaultURL == currentDefaultURL {
+        // A shim whose script differs from what install() writes today is outdated too: one written before
+        // #665 exports HARBOR_CLERK_INSECURE_SKIP_VERIFY=1, which the CLI now ignores with a note, and sets no CA,
+        // so a LAN or Tailscale gateway hostname fails verification until the shim is re-installed.
+        let expected = makeShimContent(
+            bundleResources: currentBundle,
+            defaultURL: currentDefaultURL,
+            gatewayRootCA: gatewayRootCA
+        )
+        if embeddedBundle == currentBundle && embeddedDefaultURL == currentDefaultURL && contents == expected {
             return .installed(path: url.path)
         } else {
             return .installedOutdated(path: url.path, currentBundle: currentBundle)
@@ -97,7 +116,7 @@ final class CliShimInstaller {
     static func install() throws {
         let bundle = Bundle.main.resourceURL!.path
         let defaultURL = AppSettings.shared.localMCPBaseURL
-        let shim = makeShimContent(bundleResources: bundle, defaultURL: defaultURL)
+        let shim = makeShimContent(bundleResources: bundle, defaultURL: defaultURL, gatewayRootCA: currentGatewayRootCA())
 
         let dir = shimPath.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
@@ -120,12 +139,39 @@ final class CliShimInstaller {
 
     // MARK: - Internal helpers
 
+    /// Where Caddy keeps the root CA it signs the gateway's certificate with under `tls internal`:
+    /// GatewayService runs it with `XDG_DATA_HOME` = `<dataDir>/caddy-data`.
+    static func gatewayRootCAPath(dataDir: URL) -> String {
+        dataDir.appendingPathComponent("caddy-data/caddy/pki/authorities/local/root.crt").path
+    }
+
+    /// The root CA to verify the gateway against, or nil when the operator supplied the certificate.
+    /// Custom mode needs no CA line: the CLI verifies against the OS trust store (the macOS keychain, through
+    /// truststore), so a CA the operator trusts there, mkcert's or a company's, is trusted by the CLI too.
+    static func currentGatewayRootCA() -> String? {
+        AppSettings.shared.gatewayCertificateMode == .internal ? gatewayRootCAPath(dataDir: AppSettings.dataDir) : nil
+    }
+
+    /// The shim's TLS line (#665). The CLI always verifies; there is nothing to skip. It points
+    /// `HARBOR_CLERK_CA_CERT` at Caddy's local root CA when the gateway signs its own certificate and that file
+    /// exists; the CLI adds that CA to the OS trust store it verifies against, so it holds for every hostname, a
+    /// publicly trusted one included. The user's own `HARBOR_CLERK_CA_CERT` wins. With an operator-supplied
+    /// certificate there is no line: the OS trust store (keychain included) decides.
+    static func tlsLines(gatewayRootCA: String?) -> String {
+        guard let rootCA = gatewayRootCA else {
+            return "# The gateway's certificate is the operator's own: TLS is verified against the default trust store."
+        }
+        return "# TLS is verified against the default trust store plus the gateway's own root CA.\n"
+            + #"if [ -z "${HARBOR_CLERK_CA_CERT:-}" ] && [ -f ""# + rootCA
+            + #"" ]; then export HARBOR_CLERK_CA_CERT=""# + rootCA + #""; fi"#
+    }
+
     /// Generate the shim script content with `BUNDLE_RESOURCES` and the
     /// default local HTTPS gateway URL baked in. The URL line uses `${VAR:-default}` so a
     /// user can still override `HARBOR_CLERK_URL` in their shell for unusual
     /// deployments (e.g. pointing the CLI at a different Harbor Clerk
     /// instance on the network).
-    static func makeShimContent(bundleResources: String, defaultURL: String) -> String {
+    static func makeShimContent(bundleResources: String, defaultURL: String, gatewayRootCA: String? = nil) -> String {
         return """
         #!/bin/sh
         # harbor-clerk — installed by Harbor Clerk Server
@@ -136,7 +182,7 @@ final class CliShimInstaller {
         export PYTHONPATH="$BUNDLE_RESOURCES/venv/lib"
         export PYTHONDONTWRITEBYTECODE=1
         export HARBOR_CLERK_URL="${HARBOR_CLERK_URL:-\(defaultURL)}"
-        export HARBOR_CLERK_INSECURE_SKIP_VERIFY="${HARBOR_CLERK_INSECURE_SKIP_VERIFY:-1}"
+        \(tlsLines(gatewayRootCA: gatewayRootCA))
         exec "$BUNDLE_RESOURCES/venv/bin/python" -m harbor_clerk.cli.main "$@"
         """
     }

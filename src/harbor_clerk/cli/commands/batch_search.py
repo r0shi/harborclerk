@@ -77,7 +77,7 @@ def run(args) -> int:
             return 1
         arguments["metadata_filter"] = metadata_filter
 
-    cfg = resolve_config(url=args.url, api_key=args.api_key, insecure=args.insecure)
+    cfg = resolve_config(url=args.url, api_key=args.api_key, ca_cert=args.ca_cert)
     mode = resolve_mode(force_json=bool(args.json), fmt=args.format, isatty=sys.stdout.isatty())
     with McpHttpClient(cfg) as client:
         payload = client.call_tool("kb_batch_search", arguments)

@@ -1,5 +1,6 @@
 """Tests for /api/system/* endpoints."""
 
+import re
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -474,7 +475,7 @@ async def test_a_probe_that_never_reaches_embed_is_degraded_not_busy(client, mon
 
     data = await _settled_health(client)
 
-    assert data["checks"]["embedder"] == f"error: {timeout_exc}"
+    assert re.fullmatch(r"error: timeout \(ref [0-9a-f]{8}\)", data["checks"]["embedder"]), data["checks"]["embedder"]
     assert "embedder" not in data["notes"]
 
 
@@ -651,6 +652,25 @@ async def test_kb_system_health_reads_a_dead_embedder_as_an_error_when_polled_ra
         data = json.loads(await kb_system_health())
         assert data["checks"]["embedder"].startswith("error"), f"poll {poll}: {data['checks']['embedder']}"
         assert data["status"] == "degraded"
+
+
+async def test_kb_system_health_publishes_no_exception_text(mcp_admin, monkeypatch):
+    """The MCP twin of /system/health: a storage error's text stays in the log (CWE-209)."""
+    import json
+
+    from harbor_clerk import storage
+    from harbor_clerk.mcp_server import kb_system_health
+
+    class _BrokenStorage:
+        def bucket_exists(self, _name):
+            raise OSError("[Errno 13] Permission denied: '/srv/detail-marker-7f3a/originals'")
+
+    monkeypatch.setattr(storage, "get_storage", lambda: _BrokenStorage())
+
+    raw = await kb_system_health()
+
+    assert "detail-marker-7f3a" not in raw
+    assert re.fullmatch(r"error: failed \(ref [0-9a-f]{8}\)", json.loads(raw)["checks"]["storage"]), raw
 
 
 async def test_kb_system_health_does_not_wait_for_the_first_probe(mcp_admin, monkeypatch):
@@ -2016,11 +2036,15 @@ async def test_health_check_names_a_timing_out_embedder(client, monkeypatch):
 
     data = await _settled_health(client)
 
-    assert data["checks"]["embedder"] == "error: ReadTimeout"
+    assert re.fullmatch(r"error: timeout \(ref [0-9a-f]{8}\)", data["checks"]["embedder"]), data["checks"]["embedder"]
     assert data["status"] == "degraded"
 
 
-async def test_health_check_keeps_the_message_when_there_is_one(client, monkeypatch):
+async def test_health_check_logs_the_message_and_publishes_a_code(client, monkeypatch, caplog):
+    """/api/system/health is unauthenticated: the exception's text goes to the log under the
+    reference the response quotes, and the response carries the code alone (CWE-209)."""
+    import logging
+
     import httpx
 
     from harbor_clerk.config import get_settings
@@ -2030,22 +2054,27 @@ async def test_health_check_keeps_the_message_when_there_is_one(client, monkeypa
 
     async def _selective_get(self, url, *args, **kwargs):
         if str(url) == tika_probe:
-            raise httpx.ConnectError("connection refused")
+            raise httpx.ConnectError("connection refused by tika-marker-detail")
         return await real_get(self, url, *args, **kwargs)
 
     monkeypatch.setattr(httpx.AsyncClient, "get", _selective_get)
 
-    resp = await client.get("/api/system/health")
-    assert resp.json()["checks"]["tika"] == "error: ConnectError: connection refused"
+    with caplog.at_level(logging.ERROR, logger="harbor_clerk.api.routes.system"):
+        resp = await client.get("/api/system/health")
+    tika = resp.json()["checks"]["tika"]
+    match = re.fullmatch(r"error: unreachable \(ref ([0-9a-f]{8})\)", tika)
+    assert match, tika
+    assert "tika-marker-detail" not in resp.text
+    logged = [r.getMessage() for r in caplog.records if match.group(1) in r.getMessage()]
+    assert logged and "ConnectError: connection refused by tika-marker-detail" in logged[0], logged
 
 
-async def test_health_check_bounds_the_detail_it_publishes(client, monkeypatch):
+async def test_health_check_publishes_none_of_a_long_message(client, monkeypatch):
     """/api/system/health is unauthenticated, and a driver error can stringify
-    with the failing statement and connection detail. Bound what goes out."""
+    with the failing statement and connection detail. None of it goes out."""
     import httpx
 
     from harbor_clerk.config import get_settings
-    from harbor_clerk.error_text import HEALTH_DETAIL_LIMIT
 
     real_get = httpx.AsyncClient.get
     embedder_health = f"{get_settings().embedder_url}/health"
@@ -2059,8 +2088,7 @@ async def test_health_check_bounds_the_detail_it_publishes(client, monkeypatch):
 
     rendered = (await _settled_health(client))["checks"]["embedder"]
 
-    assert len(rendered) < HEALTH_DETAIL_LIMIT + 100, f"unbounded detail published: {len(rendered)} chars"
-    assert rendered.endswith("…")
+    assert re.fullmatch(r"error: unreachable \(ref [0-9a-f]{8}\)", rendered), rendered
 
 
 async def test_no_health_check_renders_a_dangling_prefix(client, monkeypatch):
@@ -2085,7 +2113,7 @@ async def test_no_health_check_renders_a_dangling_prefix(client, monkeypatch):
     monkeypatch.setattr(httpx.AsyncClient, "get", _selective_get)
 
     checks = (await _settled_health(client))["checks"]
-    assert checks["embedder"] == "error: ConnectTimeout"
+    assert re.fullmatch(r"error: timeout \(ref [0-9a-f]{8}\)", checks["embedder"]), checks["embedder"]
     for name, value in checks.items():
         assert value.strip() != "error:", f"{name} rendered a bare prefix"
         assert not value.endswith(": "), f"{name} rendered a dangling colon: {value!r}"

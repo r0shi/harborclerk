@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import ssl
 import uuid
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -11,6 +12,7 @@ import httpx
 
 from harbor_clerk.cli import __version__
 from harbor_clerk.cli.config import CliConfig
+from harbor_clerk.cli.tls import os_trust
 
 ErrorKind = Literal["connection", "auth", "cli_disabled", "http", "protocol"]
 
@@ -26,16 +28,39 @@ class McpClientError(Exception):
         return self.message
 
 
+# What a certificate the CLI could not verify needs from the operator (#665): the CA. There is no way to skip
+# the check.
+CERTIFICATE_HINT = (
+    "The server's TLS certificate could not be verified. Pass --ca-cert (or set HARBOR_CLERK_CA_CERT) with the CA "
+    "that signed it, which the CLI adds to the OS trust store: for the Harbor Clerk Server gateway, "
+    "~/Library/Application Support/Harbor Clerk/caddy-data/caddy/pki/authorities/local/root.crt (used "
+    "automatically once it exists); for Docker Compose, "
+    "Caddy's root CA (see docs/integrations.md). HARBOR_CLERK_URL must use the hostname the certificate names."
+)
+
+
+def _certificate_rejected(exc: BaseException) -> bool:
+    """Whether ``exc`` (or what caused it) is a failed certificate verification."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(current):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 class McpHttpClient:
     """Synchronous JSON-RPC over HTTP client for POST /mcp."""
 
     def __init__(self, config: CliConfig) -> None:
         self._config = config
-        verify = not config.insecure
         self._http = httpx.Client(
             base_url=config.url,
             timeout=httpx.Timeout(30.0, connect=10.0),
-            verify=verify,
+            # Always verified (#665): the OS trust store, plus the CA resolve_config settled on.
+            verify=os_trust(ca_cert=config.ca_cert),
             # Follow redirects: the CLI posts to /mcp/, which current servers
             # answer directly, but a reverse proxy in front of one may still
             # redirect, and httpx's default (no follow) would surface that as a
@@ -69,7 +94,10 @@ class McpHttpClient:
         except (httpx.TransportError, ConnectionError) as e:
             # A reset or a cut response is a connection failure to the user as much as a refusal is; narrower
             # left a traceback on the terminal (#690).
-            raise McpClientError(kind="connection", message=str(e)) from e
+            message = str(e)
+            if _certificate_rejected(e):
+                message = f"{message}\n{CERTIFICATE_HINT}"
+            raise McpClientError(kind="connection", message=message) from e
 
         if resp.status_code == 401:
             raise McpClientError(

@@ -11,8 +11,12 @@ from harbor_clerk.api.routes import search as search_route
 from harbor_clerk.api.schemas.search import SearchRequest, SearchResponse
 from harbor_clerk.search_types import SearchResult
 
+# No pytest.mark.anyio: pyproject sets asyncio_mode = "auto", so pytest-asyncio runs these on the same loop
+# as their fixtures (db_session, client). The anyio marker ran them on anyio's loop instead, and which loop a
+# pooled connection or the session's futures belonged to then depended on what ran before: "attached to a
+# different loop" in CI (tests/api/test_reprocess_failed.py has the history).
 
-@pytest.mark.anyio
+
 async def test_rest_search_forwards_metadata_filter_and_text_contains(monkeypatch) -> None:
     captured: dict[str, object] = {}
 
@@ -57,7 +61,6 @@ async def test_rest_search_forwards_metadata_filter_and_text_contains(monkeypatc
     assert captured["job_issue"] == "entity_skipped"
 
 
-@pytest.mark.anyio
 async def test_rest_search_returns_422_for_invalid_filter(monkeypatch) -> None:
     async def fake_hybrid_search(*args, **kwargs):
         raise ValueError("metadata_filter keys must be exactly 'namespace.key'")

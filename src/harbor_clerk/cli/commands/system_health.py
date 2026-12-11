@@ -27,7 +27,7 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
 def run(args) -> int:
     arguments: dict = {}
 
-    cfg = resolve_config(url=args.url, api_key=args.api_key, insecure=args.insecure)
+    cfg = resolve_config(url=args.url, api_key=args.api_key, ca_cert=args.ca_cert)
     mode = resolve_mode(force_json=bool(args.json), fmt=args.format, isatty=sys.stdout.isatty())
     with McpHttpClient(cfg) as client:
         payload = client.call_tool("kb_system_health", arguments)

@@ -5,7 +5,6 @@ import logging
 import uuid
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -14,17 +13,26 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from harbor_clerk.api.deps import Principal, require_admin
+from harbor_clerk.api.routes.auth import _is_secure_request
 from harbor_clerk.auth import verify_password
 from harbor_clerk.config import get_settings, sync_native_config
 from harbor_clerk.db import get_session
 from harbor_clerk.models import OAuthClient, OAuthCode, OAuthToken
 from harbor_clerk.models.user import User
 from harbor_clerk.oauth import (
+    CONSENT_CSRF_MAX_AGE_SECONDS,
+    consent_csrf_cookie_name,
+    consent_csrf_valid,
     create_authorization_code,
     get_client,
+    issue_consent_csrf,
     issue_tokens,
+    redirect_uri_problem,
+    redirect_uri_refusal,
+    redirect_with,
     refresh_access_token,
     register_client,
+    registered_redirect_uri,
     revoke_token,
     verify_client_secret,
 )
@@ -57,6 +65,7 @@ def _consent_html(
     state: str,
     code_challenge: str,
     code_challenge_method: str,
+    csrf_token: str,
     error: str | None = None,
 ) -> str:
     """Render the server-side consent / login page."""
@@ -68,6 +77,7 @@ def _consent_html(
     e_state = html.escape(state)
     e_code_challenge = html.escape(code_challenge)
     e_code_challenge_method = html.escape(code_challenge_method)
+    e_csrf_token = html.escape(csrf_token)
 
     error_block = ""
     if error:
@@ -120,6 +130,7 @@ def _consent_html(
     <input type="hidden" name="scope" value="{e_scope}">
     <input type="hidden" name="code_challenge" value="{e_code_challenge}">
     <input type="hidden" name="code_challenge_method" value="{e_code_challenge_method}">
+    <input type="hidden" name="csrf_token" value="{e_csrf_token}">
     <label for="email">Email</label>
     <input type="email" id="email" name="email" required autocomplete="email">
     <label for="password">Password</label>
@@ -132,6 +143,62 @@ def _consent_html(
 </div>
 </body>
 </html>"""
+
+
+def _consent_fields(
+    client_id: str, redirect_uri: str, state: str, scope: str, code_challenge: str, code_challenge_method: str
+) -> tuple[str, ...]:
+    """What a consent token is bound to: everything the form posts back except the credentials and the action."""
+    return (client_id, redirect_uri, state, scope, code_challenge, code_challenge_method)
+
+
+def _consent_response(
+    request: Request,
+    *,
+    client_name: str,
+    client_id: str,
+    redirect_uri: str,
+    state: str,
+    scope: str,
+    code_challenge: str,
+    code_challenge_method: str,
+    error: str | None = None,
+) -> HTMLResponse:
+    """The consent page with a fresh CSRF token, and the cookie it is bound to."""
+    fields = _consent_fields(client_id, redirect_uri, state, scope, code_challenge, code_challenge_method)
+    nonce, token = issue_consent_csrf(fields)
+    response = HTMLResponse(
+        _consent_html(
+            client_name=client_name,
+            scope=scope,
+            client_id=client_id,
+            redirect_uri=redirect_uri,
+            state=state,
+            code_challenge=code_challenge,
+            code_challenge_method=code_challenge_method,
+            csrf_token=token,
+            error=error,
+        )
+    )
+    response.set_cookie(
+        key=consent_csrf_cookie_name(fields),
+        value=nonce,
+        max_age=CONSENT_CSRF_MAX_AGE_SECONDS,
+        path="/oauth",
+        httponly=True,
+        secure=_is_secure_request(request),
+        samesite="strict",
+    )
+    return response
+
+
+def _consent_redirect(request: Request, url: str, cookie_name: str) -> RedirectResponse:
+    """The redirect that ends a consent: this form's cookie is spent with it, and only this form's."""
+    response = RedirectResponse(url=url, status_code=302)
+    response.delete_cookie(
+        cookie_name, path="/oauth", secure=_is_secure_request(request), httponly=True, samesite="strict"
+    )
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -181,6 +248,14 @@ async def oauth_register(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="redirect_uris is required and must be a non-empty list",
         )
+    for position, uri in enumerate(redirect_uris):
+        problem = redirect_uri_problem(uri)
+        if problem is not None:
+            # The URI itself is not echoed back.
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"redirect_uris[{position}] is not allowed: {problem}",
+            )
 
     client, raw_secret = await register_client(
         session,
@@ -213,9 +288,9 @@ async def oauth_register(
 # ---------------------------------------------------------------------------
 
 
-# TODO: add CSRF token to consent form
 @router.get("/oauth/authorize", response_class=HTMLResponse)
 async def oauth_authorize_get(
+    request: Request,
     response_type: str = Query(...),
     client_id: str = Query(...),
     redirect_uri: str = Query(...),
@@ -234,8 +309,9 @@ async def oauth_authorize_get(
     client = await get_client(session, cid)
     if client is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unknown client_id")
-    if redirect_uri not in client.redirect_uris:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="redirect_uri not registered")
+    target = registered_redirect_uri(client, redirect_uri)
+    if target is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=redirect_uri_refusal(client, redirect_uri))
     if response_type != "code":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported response_type")
     if code_challenge_method != "S256":
@@ -243,21 +319,21 @@ async def oauth_authorize_get(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Only S256 code_challenge_method is supported"
         )
 
-    return HTMLResponse(
-        _consent_html(
-            client_name=client.client_name or "",
-            scope=scope,
-            client_id=client_id,
-            redirect_uri=redirect_uri,
-            state=state,
-            code_challenge=code_challenge,
-            code_challenge_method=code_challenge_method,
-        )
+    return _consent_response(
+        request,
+        client_name=client.client_name or "",
+        client_id=client_id,
+        redirect_uri=target,
+        state=state,
+        scope=scope,
+        code_challenge=code_challenge,
+        code_challenge_method=code_challenge_method,
     )
 
 
 @router.post("/oauth/authorize")
 async def oauth_authorize_post(
+    request: Request,
     action: str = Form(...),
     client_id: str = Form(...),
     redirect_uri: str = Form(...),
@@ -267,6 +343,7 @@ async def oauth_authorize_post(
     code_challenge_method: str = Form("S256"),
     email: str = Form(""),
     password: str = Form(""),
+    csrf_token: str = Form(""),
     session: AsyncSession = Depends(get_session),
 ):
     # Validate client
@@ -278,61 +355,63 @@ async def oauth_authorize_post(
     client = await get_client(session, cid)
     if client is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unknown client_id")
-    if redirect_uri not in client.redirect_uris:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="redirect_uri not registered")
+    # Every redirect below goes to the stored, checked URI, never to the request's string.
+    target = registered_redirect_uri(client, redirect_uri)
+    if target is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=redirect_uri_refusal(client, redirect_uri))
+
+    # Both answers need the token the consent page issued to this browser for this request: without it a
+    # page on another site could post a deny (a redirect from here) or try passwords. No redirect on refusal.
+    fields = _consent_fields(client_id, target, state, scope, code_challenge, code_challenge_method)
+    cookie_name = consent_csrf_cookie_name(fields)
+    if not consent_csrf_valid(request.cookies.get(cookie_name), csrf_token, fields):
+        return HTMLResponse(
+            "<!DOCTYPE html><title>Authorize — Harbor Clerk</title><p>This authorization form has expired or did "
+            "not come from Harbor Clerk. Start again from the application that sent you here.</p>",
+            status_code=status.HTTP_403_FORBIDDEN,
+        )
 
     # Deny → redirect with error
     if action == "deny":
-        params = urlencode({"error": "access_denied", "state": state})
-        return RedirectResponse(url=f"{redirect_uri}?{params}", status_code=302)
+        return _consent_redirect(
+            request, redirect_with(target, {"error": "access_denied", "state": state}), cookie_name
+        )
+
+    def _again(error: str) -> HTMLResponse:
+        return _consent_response(
+            request,
+            client_name=client.client_name or "",
+            client_id=client_id,
+            redirect_uri=target,
+            state=state,
+            scope=scope,
+            code_challenge=code_challenge,
+            code_challenge_method=code_challenge_method,
+            error=error,
+        )
 
     # Authorize → authenticate user
     result = await session.execute(select(User).where(User.email == email))
     user = result.scalar_one_or_none()
     if user is None or not verify_password(password, user.password_hash):
-        return HTMLResponse(
-            _consent_html(
-                client_name=client.client_name or "",
-                scope=scope,
-                client_id=client_id,
-                redirect_uri=redirect_uri,
-                state=state,
-                code_challenge=code_challenge,
-                code_challenge_method=code_challenge_method,
-                error="Invalid email or password",
-            ),
-            status_code=200,
-        )
+        return _again("Invalid email or password")
 
     if user.role.value != "admin":
-        return HTMLResponse(
-            _consent_html(
-                client_name=client.client_name or "",
-                scope=scope,
-                client_id=client_id,
-                redirect_uri=redirect_uri,
-                state=state,
-                code_challenge=code_challenge,
-                code_challenge_method=code_challenge_method,
-                error="Only admin users can authorize OAuth clients",
-            ),
-            status_code=200,
-        )
+        return _again("Only admin users can authorize OAuth clients")
 
     # Create authorization code
     raw_code = await create_authorization_code(
         session,
         client_id=cid,
         user_id=user.user_id,
-        redirect_uri=redirect_uri,
+        redirect_uri=target,
         scope=scope,
         code_challenge=code_challenge,
         code_challenge_method=code_challenge_method,
     )
     await session.commit()
 
-    params = urlencode({"code": raw_code, "state": state})
-    return RedirectResponse(url=f"{redirect_uri}?{params}", status_code=302)
+    return _consent_redirect(request, redirect_with(target, {"code": raw_code, "state": state}), cookie_name)
 
 
 # ---------------------------------------------------------------------------

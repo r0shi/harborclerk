@@ -26,14 +26,22 @@ from harbor_clerk.api.schemas.mail import (
     WatchedLabelCreate,
     WatchedLabelResponse,
 )
+from harbor_clerk.api.scope import redact_path_tokens
 from harbor_clerk.db import get_session
 from harbor_clerk.error_text import describe_error, message_or_type
+from harbor_clerk.log_setup import log_safe
 from harbor_clerk.mail import AuthError, IMAPConnection, discover_folders
 from harbor_clerk.models import MailAccount, WatchedLabel
 from harbor_clerk.secrets import get_cipher
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["mail"])
+
+
+def _stored_error(text: str | None) -> str | None:
+    """A stored ``last_error`` as a response carries it. The mail observer records ``describe_error`` of a
+    failed connect, and an OSError's message can name a host path; the reason stays, the path does not."""
+    return redact_path_tokens(text) if text else text
 
 
 def _account_to_response(a: MailAccount) -> MailAccountResponse:
@@ -45,7 +53,7 @@ def _account_to_response(a: MailAccount) -> MailAccountResponse:
         imap_port=a.imap_port,
         imap_username=a.imap_username,
         status=a.status,  # type: ignore[arg-type]
-        last_error=a.last_error,
+        last_error=_stored_error(a.last_error),
         last_connected_at=a.last_connected_at,
         created_at=a.created_at,
     )
@@ -143,7 +151,7 @@ async def test_mail_account(
     try:
         password = cipher.decrypt(account.app_password_ciphertext, account.key_fingerprint).decode()
     except Exception as exc:
-        logger.warning("decrypt failed for account %s: %s", account_id, exc)
+        logger.warning("decrypt failed for account %s: %s", log_safe(account_id), log_safe(exc))
         account.status = "key_mismatch"
         account.last_error = "key fingerprint does not match active master key"
         await session.commit()
@@ -167,8 +175,11 @@ async def test_mail_account(
         return TestConnectionResponse(success=False, error=detail)
     except Exception as exc:
         # Network errors, timeouts, etc. — don't change account status
-        # (the account isn't broken, just unreachable right now).
-        return TestConnectionResponse(success=False, error=f"connection failed: {describe_error(exc)}")
+        # (the account isn't broken, just unreachable right now). The reason is the point of this admin
+        # diagnostic, so it stays (describe_error: type and message, never a traceback); a path in it does not.
+        return TestConnectionResponse(
+            success=False, error=f"connection failed: {redact_path_tokens(describe_error(exc))}"
+        )
     finally:
         # One close for every exit — success, auth failure, network error, and
         # cancellation. AuthError comes from login(), after connect() completed
@@ -207,7 +218,7 @@ def _label_to_response(lbl: WatchedLabel) -> WatchedLabelResponse:
         label_path=lbl.label_path,
         display_name=lbl.display_name,
         status=lbl.status,  # type: ignore[arg-type]
-        last_error=lbl.last_error,
+        last_error=_stored_error(lbl.last_error),
         last_synced_at=lbl.last_synced_at,
         last_uid_seen=lbl.last_uid_seen,
         uidvalidity=lbl.uidvalidity,

@@ -13,6 +13,7 @@ from harbor_clerk.api.schemas.auth import LoginResponse, UserInfo
 from harbor_clerk.auth import create_access_token, create_refresh_token, hash_password
 from harbor_clerk.config import get_settings
 from harbor_clerk.db import get_session
+from harbor_clerk.log_setup import log_safe
 from harbor_clerk.models import User
 from harbor_clerk.models.enums import UserRole
 from harbor_clerk.password_validation import validate_password
@@ -63,7 +64,7 @@ async def setup(
     await session.execute(update(User).where(User.user_id == user.user_id).values(last_login_at=datetime.now(UTC)))
     await session.commit()
 
-    logger.info("Initial admin created via setup: %s", body.email)
+    logger.info("Initial admin created via setup: %s", log_safe(body.email))
 
     access_token = create_access_token(user.user_id, user.role.value)
     refresh_token = create_refresh_token(user.user_id)

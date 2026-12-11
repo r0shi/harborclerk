@@ -40,6 +40,10 @@ run from the repository root.
    `HC_ACCEPTANCE_ALLOW_MODEL_SWAP=1` they may activate the smallest downloaded
    model when none is; it then stays active and becomes the app's persisted
    default (activation writes `llm_model_id` to config.json).
+5. TLS: the run below targets plain HTTP. Against an HTTPS instance, set
+   `HC_CA_CERT` to its CA certificate (for Caddy, its local root CA). It is
+   added to the default trust. Nothing skips verification: `HC_INSECURE` was
+   removed, and a run that still sets it fails at the start (#665).
 
 ## Run
 

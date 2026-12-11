@@ -29,7 +29,7 @@ USAGE
   harbor-clerk verify-identifier <identifier> [options]
 
 OPTIONS
-  (Inherits global flags: --url, --api-key, --insecure, --json, --format.)
+  (Inherits global flags: --url, --api-key, --ca-cert, --json, --format.)
 
 RETURNS (JSON)
   // not_found

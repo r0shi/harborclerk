@@ -20,7 +20,7 @@ from __future__ import annotations
 import argparse
 import ast
 import dataclasses
-import ipaddress
+import functools
 import json
 import os
 import platform
@@ -30,7 +30,6 @@ import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
-from urllib.parse import urlsplit
 
 REPO = Path(__file__).resolve().parents[2]
 PASS, WARN, FAIL, SKIPPED = "pass", "warn", "fail", "skipped"
@@ -312,19 +311,17 @@ def check_spacy_model(load: Load) -> Check:
     return Check(f"spaCy model {SPACY_MODEL}", PASS, "loads")
 
 
-def fetch_json(url: str) -> dict | None:
+def fetch_json(url: str, *, ca_cert: Path | None = None) -> dict | None:
+    """GET ``url`` as JSON, or None. TLS is verified the way the sweep verifies it (``tls_verify``, #665):
+    always verified, with ``--ca-cert`` added to the default trust."""
     import httpx
 
-    # Compose serves a self-signed certificate on loopback. Anywhere else, the certificate is checked.
-    host = urlsplit(url).hostname or ""
+    from scripts.test_corpora.runner.client import tls_verify
+
     try:
-        return_unverified = host == "localhost" or ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return_unverified = False
-    try:
-        r = httpx.get(url, timeout=5, verify=not return_unverified)
+        r = httpx.get(url, timeout=5, verify=tls_verify(ca_cert=ca_cert))
         return r.json() if r.status_code == 200 else None
-    except (httpx.HTTPError, ValueError):
+    except (httpx.HTTPError, ValueError, OSError):
         return None
 
 
@@ -387,7 +384,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("--llama-server", type=Path, default=APP_LLAMA_SERVER)
     p.add_argument("--json", type=Path, default=None, help="write the record here; the report reads it")
+    from scripts.test_corpora.runner.client import add_tls_arguments, check_tls_arguments
+
+    add_tls_arguments(p)
     args = p.parse_args(argv)
+    if args.api_base:
+        check_tls_arguments(p, args)
 
     named = [m.strip() for m in args.models.split(",") if m.strip()]
     checks = preflight(
@@ -395,6 +397,7 @@ def main(argv: list[str] | None = None) -> int:
         api_base=args.api_base or None,
         llama_server=args.llama_server,
         models_named=bool(named),
+        fetch=functools.partial(fetch_json, ca_cert=args.ca_cert),
     )
     for c in checks:
         print(f"  {c.status.upper():8s} {c.name}: {c.detail}")

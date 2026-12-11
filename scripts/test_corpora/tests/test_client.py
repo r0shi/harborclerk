@@ -12,7 +12,7 @@ from scripts.test_corpora.runner.client import HarborClerkClient, _evaluate_heal
 
 def make_client(handler) -> HarborClerkClient:
     transport = httpx.MockTransport(handler)
-    return HarborClerkClient(base_url="https://localhost", transport=transport, verify=False)
+    return HarborClerkClient(base_url="https://localhost", transport=transport)
 
 
 def test_login_stores_bearer_token():
@@ -1194,7 +1194,7 @@ def test_refresh_bearer_token_logs_in_again_and_the_client_uses_the_new_token():
         authorizations.append(request.headers.get("Authorization", ""))
         return httpx.Response(200, json={"status": "ok"})
 
-    c = HarborClerkClient(base_url="https://localhost", transport=httpx.MockTransport(handler), verify=False)
+    c = HarborClerkClient(base_url="https://localhost", transport=httpx.MockTransport(handler))
     c.login("u@example.com", "pw")
     assert c.get_bearer_token() == "t1"
     assert c.refresh_bearer_token() == "t2"

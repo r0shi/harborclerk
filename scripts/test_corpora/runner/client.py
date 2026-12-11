@@ -10,13 +10,16 @@ async ``mcp`` SDK, used by the Phase 1 baseline generator.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import logging
+import ssl
 import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 import httpx
@@ -224,13 +227,16 @@ class SyncMcpSession:
         *,
         bearer: Callable[[], str | None] | None = None,
         refresh_bearer: Callable[[], str | None] | None = None,
+        verify: bool | ssl.SSLContext = True,
     ) -> None:
         """``headers`` are sent as given. ``bearer`` is asked for the token before every call, so a session that
         outlives an access token (30 minutes) sends the one the REST client holds now, not the one it held when
         the session was opened (#681). ``refresh_bearer`` is called once when a call is refused with 401, and the
         call is repeated with the token it returns; the MCP call is often the first request after an expiry, so
-        the REST client's own re-login has not happened yet."""
+        the REST client's own re-login has not happened yet. ``verify`` is what the REST client was given
+        (``tls_verify``): the MCP connection checks the certificate the same way, a ``--ca-cert`` included."""
         self._url = url
+        self._verify = verify
         self._headers = headers or {}
         self._timeout = timeout
         self._bearer = bearer
@@ -246,6 +252,26 @@ class SyncMcpSession:
 
     # ── async internals ──
 
+    def _http_client_factory(self) -> Callable[..., httpx.AsyncClient]:
+        """The transport's ``httpx_client_factory``: mcp's own defaults (``create_mcp_http_client``: its
+        timeouts, and following redirects), plus this session's ``verify``."""
+        verify = self._verify
+
+        def factory(
+            headers: dict[str, str] | None = None,
+            timeout: httpx.Timeout | None = None,
+            auth: httpx.Auth | None = None,
+        ) -> httpx.AsyncClient:
+            return httpx.AsyncClient(
+                headers=headers,
+                timeout=timeout if timeout is not None else httpx.Timeout(30.0, read=300.0),
+                auth=auth,
+                follow_redirects=True,
+                verify=verify,
+            )
+
+        return factory
+
     async def _list_tools_async(self, headers: dict[str, str]) -> list[Any]:
         from mcp import ClientSession
         from mcp.client.streamable_http import streamablehttp_client
@@ -255,6 +281,7 @@ class SyncMcpSession:
                 self._url,
                 headers=headers,
                 timeout=self._timeout,
+                httpx_client_factory=self._http_client_factory(),
             ) as (read, write, _),
             ClientSession(read, write) as session,
         ):
@@ -271,6 +298,7 @@ class SyncMcpSession:
                 self._url,
                 headers=headers,
                 timeout=self._timeout,
+                httpx_client_factory=self._http_client_factory(),
             ) as (read, write, _),
             ClientSession(read, write) as session,
         ):
@@ -311,23 +339,71 @@ class SyncMcpSession:
         pass  # each call manages its own connection lifecycle
 
 
+# ── TLS (#665) ──
+#
+# Every certificate is verified; there is no switch that skips the check. Compose's Caddy serves a certificate
+# signed by its own local root CA, so the way to reach it is to verify against that root (--ca-cert), which is
+# added to the default trust, never used instead of it.
+
+
+def trust_with_ca(ca_cert: str | Path) -> ssl.SSLContext:
+    """The default trust httpx gives ``verify=True`` (certifi, or ``SSL_CERT_FILE``/``SSL_CERT_DIR``), plus
+    ``ca_cert``: the CA adds to it, so it never breaks a publicly trusted host. ``OSError`` if it does not load."""
+    context = httpx.create_ssl_context()
+    context.load_verify_locations(cafile=str(ca_cert))
+    return context
+
+
+def tls_verify(*, ca_cert: str | Path | None = None) -> bool | ssl.SSLContext:
+    """The ``verify`` a client gives httpx: the default trust, plus ``ca_cert`` (Caddy's local root) when given.
+    Never unverified."""
+    if ca_cert:
+        return trust_with_ca(ca_cert)
+    return True
+
+
+def add_tls_arguments(parser: argparse.ArgumentParser) -> None:
+    """``--ca-cert`` for the command lines that talk to Harbor Clerk (sweep, retrieval-eval, rerun_pr_j, preflight;
+    answer-eval through the sweep's parser). It reaches both the REST client and the MCP sessions
+    (``SyncMcpSession(verify=...)``)."""
+    parser.add_argument(
+        "--ca-cert",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="verify the server against this CA certificate (PEM) as well as the default trust, e.g. Caddy's local "
+        "root CA: the way to reach a self-signed instance",
+    )
+
+
+def check_tls_arguments(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Refuse a CA file that will not load at the command line, before anything runs or spends."""
+    try:
+        tls_verify(ca_cert=args.ca_cert)
+    except OSError as exc:
+        parser.error(f"--ca-cert {args.ca_cert}: {exc}")
+
+
 class HarborClerkClient:
     def __init__(
         self,
         base_url: str,
         api_key: str | None = None,
         transport: httpx.BaseTransport | None = None,
-        verify: bool = True,
+        *,
+        ca_cert: str | Path | None = None,
         timeout_seconds: float = 30.0,
     ):
         headers: dict[str, str] = {}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
+        # What this client checks the certificate with; an MCP session gets the same from tls_verify.
+        self.verify = tls_verify(ca_cert=ca_cert)
         self._client = httpx.Client(
             base_url=base_url,
             headers=headers,
             transport=transport,
-            verify=verify,
+            verify=self.verify,
             timeout=timeout_seconds,
         )
 

@@ -91,7 +91,7 @@ def test_run_reuses_captures_and_verdicts_by_default(tmp_path: Path):
             judged["n"] += 1
             return AnswerVerdict(5, 5, 5, "ok")
 
-    common = dict(workdir=tmp_path, corpus="cuad", model="m1", api_base="http://x", insecure=True, groundtruth_path=gt)
+    common = dict(workdir=tmp_path, corpus="cuad", model="m1", api_base="http://x", groundtruth_path=gt)
 
     rc = run(**common, label="r1", refresh=False, rejudge=False, capture_fn=fake_capture, judge=FakeJudge())
     assert rc == 0 and captures["n"] == 1 and judged["n"] == 1
@@ -132,7 +132,6 @@ def test_run_handles_empty_groundtruth(tmp_path: Path):
         api_base="http://x",
         refresh=False,
         rejudge=False,
-        insecure=True,
         groundtruth_path=gt,
         capture_fn=no_capture,
         judge=FakeJudge(),
@@ -191,7 +190,6 @@ def test_run_rejudges_when_verdict_file_is_corrupt(tmp_path: Path):
         api_base="http://x",
         refresh=False,
         rejudge=False,
-        insecure=True,
         groundtruth_path=gt,
         capture_fn=counting_capture,
         judge=FakeJudge(),
@@ -354,7 +352,6 @@ def test_run_overrides_completeness_for_find_items_with_compute_coverage(tmp_pat
         api_base="http://x",
         refresh=False,
         rejudge=False,
-        insecure=True,
         groundtruth_path=gt,
         capture_fn=capture_two_of_four,
         judge=FakeJudge(),

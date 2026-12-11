@@ -366,7 +366,16 @@ column, derived from each route's dependency tree.
   absolute on-disk path (`redact_paths_for_principal`).
 - **OAuth 2.1** with dynamic client registration is implemented for connector
   clients: PKCE, authorization codes, token issue/refresh/revoke, and
-  `.well-known` discovery documents.
+  `.well-known` discovery documents. A redirect URI is registered only if it is
+  `https`, `http` to a loopback or private-network host (private, link-local and
+  CGNAT ranges, or a `.local`, `.lan`, `.internal`, `.home.arpa`, `.ts.net` or
+  single-label name; never a public host), or a native app's private-use scheme
+  (`oauth.redirect_uri_problem`), and authorize redirects only to the stored
+  entry the request names exactly, checked again; a stored URI the rule now
+  refuses is answered with the reason. The consent form's approve and deny both
+  need its CSRF token: an HMAC over a nonce in a SameSite=Strict cookie named
+  for that authorize request (so concurrent flows do not collide), the time and
+  the request, valid for ten minutes.
 - **Secret storage** — sensitive values (mail-account app passwords, future
   OAuth tokens) are encrypted in Postgres with a per-deployment master key.
   `HARBOR_CLERK_MASTER_KEY` is a hard startup requirement for every service.

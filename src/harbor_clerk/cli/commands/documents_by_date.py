@@ -67,7 +67,7 @@ def run(args) -> int:
             sys.stderr.write(f"harbor-clerk: --metadata-filter must be valid JSON: {exc}\n")
             return 1
 
-    cfg = resolve_config(url=args.url, api_key=args.api_key, insecure=args.insecure)
+    cfg = resolve_config(url=args.url, api_key=args.api_key, ca_cert=args.ca_cert)
     mode = resolve_mode(force_json=bool(args.json), fmt=args.format, isatty=sys.stdout.isatty())
     with McpHttpClient(cfg) as client:
         payload = client.call_tool("kb_documents_by_date", arguments)

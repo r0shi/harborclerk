@@ -1,11 +1,4 @@
-"""Tests for API request log model and helper (no ASGI client needed).
-
-The async DB tests are skipped on Python < 3.14 due to event loop
-mismatch between the session-scoped engine and asyncpg in CI (3.12).
-Path normalization tests (pure functions) always run.
-"""
-
-import sys
+"""Tests for API request log model and helper (no ASGI client needed)."""
 
 import pytest
 from sqlalchemy import select
@@ -17,11 +10,12 @@ from harbor_clerk.api.request_log import log_api_request
 from harbor_clerk.api.scope import KeyScope
 from harbor_clerk.models.api_request_log import ApiRequestLog
 
-_skip_312 = pytest.mark.skipif(sys.version_info < (3, 14), reason="event loop compat requires Python 3.14+")
+# No pytest.mark.anyio: pyproject sets asyncio_mode = "auto", so pytest-asyncio runs these on the same loop
+# as their fixtures (db_session, client). The anyio marker ran them on anyio's loop instead, and which loop a
+# pooled connection or the session's futures belonged to then depended on what ran before: "attached to a
+# different loop" in CI (tests/api/test_reprocess_failed.py has the history).
 
 
-@_skip_312
-@pytest.mark.anyio
 async def test_create_request_log_entry(db_session: AsyncSession):
     """Basic insert and read-back."""
     entry = ApiRequestLog(
@@ -44,8 +38,6 @@ async def test_create_request_log_entry(db_session: AsyncSession):
     assert row.duration_ms == 42
 
 
-@_skip_312
-@pytest.mark.anyio
 async def test_log_api_request_helper(db_session: AsyncSession):
     """log_api_request creates an entry with all fields."""
     await log_api_request(
@@ -65,8 +57,6 @@ async def test_log_api_request_helper(db_session: AsyncSession):
     assert row.duration_ms == 55
 
 
-@_skip_312
-@pytest.mark.anyio
 async def test_log_api_request_denied(db_session: AsyncSession):
     """Denied requests are logged with status_detail."""
     await log_api_request(
@@ -100,8 +90,6 @@ def test_normalize_path_multiple_uuids():
     assert result == "GET /api/docs/{id}/versions/{id}"
 
 
-@_skip_312
-@pytest.mark.anyio
 async def test_mcp_call_tool_denied_is_logged(_engine, db_session, admin_user):
     """ScopedFastMCP.call_tool logs denied tool calls to api_request_log."""
     from unittest.mock import patch
