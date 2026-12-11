@@ -15,21 +15,37 @@ logger = logging.getLogger(__name__)
 # Temporary files of FilesystemBackend.put_new_object; never listed as objects.
 PARTIAL_PREFIX = ".partial-"
 
-# Names that are not a file of their own: a key segment equal to one names a
-# directory (the segment's own or its parent), never an object (#853).
-_DOT_NAMES = frozenset({"", ".", ".."})
+# Segments that do not name a file of their own: empty (a leading, doubled or
+# trailing `/`), `.` and `..` (#853).
+_NON_FILE_SEGMENTS = frozenset({"", ".", ".."})
+
+
+def is_safe_key(key: str) -> bool:
+    """A key the filesystem backend maps to a file inside the bucket directory: the one rule.
+
+    No empty segment between slashes (which also refuses the empty key and a
+    leading, doubled or trailing `/`), and no `.` or `..` segment. Only `/`
+    separates segments; a backslash is an ordinary character. Used by
+    `FilesystemBackend._path`, by every key builder (through
+    `safe_object_name`) and by the MinIO copy tool.
+    """
+    return all(part not in _NON_FILE_SEGMENTS for part in key.split("/"))
 
 
 def safe_object_name(name: str | None, fallback: str = "file") -> str:
     """The last path component of ``name``, usable as a storage key's final segment.
 
     Every key ends in a name from outside (an upload's filename, a mail
-    attachment's). ``os.path.basename`` drops any directory part, but leaves
+    attachment's). ``os.path.basename`` drops any directory part but leaves
     ``.`` and ``..``, which would make the key name a directory; those, and an
-    empty result, become ``fallback`` (#853).
+    empty result, become ``fallback`` (#853). A name starting with
+    ``PARTIAL_PREFIX`` gets a leading ``_``: such a file is an unfinished
+    write to `list_objects` and `remove_partials`, which would hide or delete it.
     """
     base = os.path.basename(name or "")
-    return fallback if base in _DOT_NAMES else base
+    if not is_safe_key(base):
+        return fallback
+    return "_" + base if base.startswith(PARTIAL_PREFIX) else base
 
 
 class StorageResponse:
@@ -181,13 +197,13 @@ class FilesystemBackend(StorageBackend):
         """The file for ``key``, which must lie strictly inside the bucket directory.
 
         Keys are built by the server, but a key is checked here too (#853): one
-        with a `.` or `..` segment is refused outright, and the resolved path
+        `is_safe_key` refuses (an empty, `.` or `..` segment) is refused outright, and the resolved path
         must stay under the resolved bucket root, so neither a dot segment nor
         an absolute key nor a symlink can reach outside storage. Raises
         ValueError otherwise.
         """
-        if any(part in (".", "..") for part in key.split("/")):
-            raise ValueError(f"storage key has a '.' or '..' segment: {key!r}")
+        if not is_safe_key(key):
+            raise ValueError(f"storage key has an empty, '.' or '..' segment: {key!r}")
         root = (self._base / bucket).resolve()
         path = self._base / bucket / key
         resolved = path.resolve()
@@ -270,7 +286,10 @@ class FilesystemBackend(StorageBackend):
         return removed
 
     def object_exists(self, bucket: str, key: str) -> bool:
-        return self._path(bucket, key).is_file()
+        try:
+            return self._path(bucket, key).is_file()
+        except ValueError:
+            return False  # a key `_path` refuses names no object
 
     def location(self, bucket: str) -> str:
         return str((self._base / bucket).resolve())

@@ -16,6 +16,8 @@ from email.header import decode_header, make_header
 from email.message import Message
 from email.utils import getaddresses, parseaddr, parsedate_to_datetime
 
+from harbor_clerk.storage import safe_object_name
+
 
 @dataclass(frozen=True)
 class AttachmentSpec:
@@ -238,7 +240,8 @@ def sanitize_subject_for_filename(subject: str) -> str:
     - Truncates to 200 chars (filesystem limits + sanity).
     - Preserves Unicode (storage backends handle UTF-8 paths fine).
     - Empty or whitespace-only input → 'untitled', and so is `.` or `..`,
-      which as a key's last segment would name a directory (#853).
+      which as a key's last segment would name a directory (#853); the
+      result is a `storage.safe_object_name`.
     """
     if not subject or not subject.strip():
         return "untitled"
@@ -246,4 +249,4 @@ def sanitize_subject_for_filename(subject: str) -> str:
     cleaned = re.sub(r"[/\\\x00-\x1f]", "_", subject)
     # Collapse runs of whitespace into single spaces
     cleaned = re.sub(r"\s+", " ", cleaned).strip()[:200]
-    return cleaned if cleaned not in ("", ".", "..") else "untitled"
+    return safe_object_name(cleaned, fallback="untitled")

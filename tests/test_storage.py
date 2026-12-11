@@ -432,23 +432,28 @@ def test_get_storage_refuses_an_unvalidated_unknown_backend(fresh_storage, monke
 # --- Key containment (#853) ---
 
 
-@pytest.mark.parametrize("key", ["originals/doc/..", "originals/doc/.", "..", ".", "originals/../x"])
-def test_fs_path_refuses_a_dot_segment(fs_backend, key):
+@pytest.mark.parametrize(
+    "key", ["originals/doc/..", "originals/doc/.", "..", ".", "originals/../x", "a//b", "a/b/", "/a", ""]
+)
+def test_fs_path_refuses_a_dot_or_empty_segment(fs_backend, key):
     fs_backend.ensure_bucket("b")
     with pytest.raises(ValueError, match="segment"):
         fs_backend.put_object("b", key, io.BytesIO(b"x"), 1)
 
 
-def test_fs_path_refuses_the_bucket_root_itself(fs_backend):
+def test_fs_path_refuses_a_key_resolving_to_the_bucket_root(fs_backend, tmp_path):
+    """A symlink to the bucket directory itself names no object."""
     fs_backend.ensure_bucket("b")
+    (tmp_path / "b" / "root").symlink_to(tmp_path / "b")
     with pytest.raises(ValueError, match="outside"):
-        fs_backend.get_object("b", "")
+        fs_backend.get_object("b", "root")
 
 
-def test_fs_path_refuses_an_absolute_key(fs_backend, tmp_path):
+def test_object_exists_is_false_for_a_refused_key(fs_backend):
+    """The startup check samples stored keys; a legacy bad one is missing, not a crash."""
     fs_backend.ensure_bucket("b")
-    with pytest.raises(ValueError, match="outside"):
-        fs_backend.get_object("b", str(tmp_path / "elsewhere.txt"))
+    assert fs_backend.object_exists("b", "") is False
+    assert fs_backend.object_exists("b", "a/..") is False
 
 
 def test_fs_path_refuses_a_key_through_a_symlink_out_of_the_bucket(fs_backend, tmp_path):
@@ -481,6 +486,8 @@ def test_fs_path_admits_a_dotted_name_that_is_not_a_dot_segment(fs_backend):
         ("dir/", "file"),
         ("...", "..."),
         (".hidden", ".hidden"),
+        (".partial-notes.txt", "_.partial-notes.txt"),
+        ("dir/.partial-x", "_.partial-x"),
     ],
 )
 def test_safe_object_name(name, expected):

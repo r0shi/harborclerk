@@ -201,6 +201,7 @@ def test_sanitize_dot_names_become_untitled():
     assert sanitize_subject_for_filename(" .. ") == "untitled"
     assert sanitize_subject_for_filename("...") == "..."
     assert sanitize_subject_for_filename(".hidden") == ".hidden"
+    assert sanitize_subject_for_filename(".partial-x.pdf") == "_.partial-x.pdf", "list_objects would hide it"
 
 
 def test_header_preamble_full_block():

@@ -788,3 +788,29 @@ async def test_download_is_a_404_without_a_path_for_any_unreadable_watched_file(
     assert str(tmp_path) not in resp.text
     errname = "ENOTDIR" if breakage == "not-a-directory" else "EACCES"
     assert any(r.levelno == logging.WARNING and errname in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("key", ["originals/docs/x/..", "originals/docs/x/missing.pdf"], ids=["refused", "missing"])
+async def test_download_of_an_unreadable_stored_original_is_a_404(client, db_session, admin_user, admin_token, key):
+    """A stored key the filesystem backend refuses (#853), or a missing file, is a 404, not a 500."""
+    from harbor_clerk.config import get_settings
+
+    doc = Document(
+        title="Stored",
+        status="active",
+        original_bucket="originals",
+        original_object_key=key,
+        mime_type="application/pdf",
+        **_DOC_DEFAULTS,
+    )
+    db_session.add(doc)
+    await db_session.commit()
+
+    s = get_settings()
+    original = s.allow_source_download
+    s.allow_source_download = True
+    try:
+        resp = await client.get(f"/api/docs/{doc.doc_id}/download", headers=auth_header(admin_token))
+    finally:
+        s.allow_source_download = original
+    assert resp.status_code == 404, resp.text
