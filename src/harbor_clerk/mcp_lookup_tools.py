@@ -589,7 +589,7 @@ async def _query_documents_by_date(
 
     Raises ``ToolInputError`` (a ValueError, written for the caller) on an invalid `direction` or
     `date_field`, an unparseable `after`/`before`, or invalid `metadata_filter` keys; ``documents_by_date``
-    returns its message. Any other ValueError (asyncpg's ``DataError`` is one) propagates.
+    returns its message. Any other ValueError propagates.
     """
     if direction not in ("earliest", "latest"):
         raise ToolInputError(f"direction must be 'earliest' or 'latest'; got {direction!r}")
@@ -717,8 +717,9 @@ async def documents_by_date(
             strict_dates=key_snippet_cap is not None,
         )
     except ToolInputError as exc:
-        # Authored refusals of the input only: any other ValueError (asyncpg's DataError is one) is not written for
-        # the caller and goes to the tool's handler, which logs it and returns a reference (CWE-209).
+        # Authored refusals of the input only: any other ValueError is not written for the caller and goes to the
+        # tool's handler, which logs it and returns a reference (CWE-209). Defence in depth: a database error
+        # arrives as SQLAlchemy's DBAPIError, not a ValueError, so this guards a ValueError raised below the query.
         return {"error": message_or_type(exc)}
 
     results: list[dict] = []

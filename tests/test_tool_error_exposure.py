@@ -228,7 +228,9 @@ async def test_an_api_key_call_that_raises_returns_and_logs_the_reference(
 
 
 class _DataErrorLike(ValueError):
-    """Stands for asyncpg's ``DataError``, a ``ValueError`` whose text carries query-argument detail."""
+    """A ``ValueError`` not written for the caller, whose text carries internal detail. Shaped like asyncpg's
+    ``DataError`` (a ``ValueError``), though SQLAlchemy wraps that one in a ``DBAPIError`` before it reaches these
+    handlers: the narrowing to ``ToolInputError`` is defence in depth against any such ``ValueError``."""
 
 
 @pytest.fixture
@@ -273,7 +275,7 @@ async def test_an_unparseable_date_is_an_authored_input_error(db_session, tool_s
 async def test_a_data_error_in_the_date_query_is_not_returned_as_its_text(
     db_session, tool_session_factory, monkeypatch, caplog
 ):
-    """``documents_by_date`` caught every ValueError and returned its text: a database DataError's too."""
+    """``documents_by_date`` caught every ValueError and returned its text, one not written for the caller too."""
     from harbor_clerk import mcp_lookup_tools
     from harbor_clerk.llm.tools import execute_tool
 
@@ -431,7 +433,7 @@ async def test_an_mcp_date_tool_returns_its_authored_input_error(db_session, too
 )
 @pytest.mark.asyncio
 async def test_rest_search_answers_422_only_for_an_authored_input_error(monkeypatch, exc, status):
-    """The REST search route turned every ValueError into a 422 carrying its text: a DataError's too."""
+    """The REST search route turned every ValueError into a 422 carrying its text, one not written for the caller too."""
     from fastapi import HTTPException
 
     from harbor_clerk.api.routes import search as search_route
@@ -503,7 +505,10 @@ async def test_rest_find_all_answers_422_only_for_an_authored_input_error(monkey
             "get_document", {"doc_id": "Lease agreement"}, "doc_id is not a valid id: 'Lease agreement'", id="get"
         ),
         pytest.param(
-            "read_passages", {"chunk_ids": "a single id"}, "chunk_ids must be a list of chunk ids", id="not-a-list"
+            "read_passages",
+            {"chunk_ids": "a single id"},
+            "Invalid arguments for read_passages: chunk_ids: Input should be a valid list",
+            id="not-a-list",
         ),
     ],
 )
@@ -549,38 +554,123 @@ async def test_a_missing_required_argument_is_an_answer_not_a_dropped_stream():
     from harbor_clerk.llm.tools import execute_tool
 
     result = json.loads(await execute_tool("read_passages", {}, uuid.uuid4()))["error"]
-    assert result.startswith("Invalid arguments for read_passages")
+    assert result == "Invalid arguments for read_passages: missing chunk_ids"
 
 
 @pytest.mark.asyncio
 async def test_arguments_the_tool_does_not_take_are_refused_before_the_call(monkeypatch):
-    from harbor_clerk.llm.tools import execute_tool
+    """A mapper that sets an argument the MCP tool has no field for is refused by name, before the call."""
+    from harbor_clerk.llm import tools
 
     called = []
 
-    async def narrow_kb_search(query: str) -> str:
-        called.append(query)
+    async def kb_search(**kwargs):
+        called.append(kwargs)
         return "{}"
 
-    monkeypatch.setattr("harbor_clerk.mcp_server.kb_search", narrow_kb_search)
-    result = json.loads(await execute_tool("search_documents", {"query": "x"}, uuid.uuid4()))["error"]
-    assert result.startswith("Invalid arguments for search_documents: not accepted: ") and not called
+    monkeypatch.setitem(tools._TOOL_DISPATCH, "search_documents", ("kb_search", lambda a: {**a, "bogus": 1}))
+    monkeypatch.setattr("harbor_clerk.mcp_server.kb_search", kb_search)
+    result = json.loads(await tools.execute_tool("search_documents", {"query": "x"}, uuid.uuid4()))["error"]
+    assert result == "Invalid arguments for search_documents: not accepted: bogus" and not called
 
 
 @pytest.mark.asyncio
 async def test_a_type_error_inside_a_tool_is_still_unexpected(monkeypatch, caplog):
+    """Valid arguments reach the tool; a TypeError its body raises is a server fault, reported by reference."""
     from harbor_clerk.llm.tools import execute_tool
 
-    async def broken(**_kwargs):
+    seen = []
+
+    async def broken(chunk_id: str, n: int = 2) -> str:
+        seen.append((chunk_id, n))
         raise TypeError(f"unsupported operand in {SECRET}")
 
-    monkeypatch.setattr("harbor_clerk.mcp_server.kb_search", broken)
+    monkeypatch.setattr("harbor_clerk.mcp_server.kb_expand_context", broken)
+    chunk_id = str(uuid.uuid4())
     with caplog.at_level(logging.ERROR, logger="harbor_clerk.llm.tools"):
-        result = await execute_tool("search_documents", {"query": "x"}, uuid.uuid4())
+        result = await execute_tool("expand_context", {"chunk_id": chunk_id, "n": 3}, uuid.uuid4())
+    assert seen == [(chunk_id, 3)]
     assert SECRET not in result
     match = REF.match(json.loads(result)["error"])
     assert match, result
     _logged_under(caplog, match.group(1))
+
+
+@pytest.mark.parametrize(
+    ("tool", "function", "arguments", "expected"),
+    [
+        pytest.param("expand_context", "kb_expand_context", {"chunk_id": "c", "n": "3"}, {"n": 3}, id="expand"),
+        pytest.param("search_documents", "kb_search", {"query": "x", "k": "5"}, {"k": 5}, id="search-mapper"),
+        pytest.param(
+            "find_all_documents", "kb_find_all", {"query": "x", "max_results": "20"}, {"max_results": 20}, id="find"
+        ),
+        pytest.param(
+            "read_document", "kb_read_document", {"doc_id": "d", "page_start": "3"}, {"page_start": 3}, id="read"
+        ),
+        pytest.param("read_passages", "kb_read_passages", {"chunk_ids": '["c"]'}, {"chunk_ids": ["c"]}, id="json-list"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_number_sent_as_a_string_is_coerced_as_over_mcp(monkeypatch, tool, function, arguments, expected):
+    """A small model often sends numbers as strings. FastMCP coerces them for an MCP caller; the chat path validates
+    against the same argument model, so the tool gets the number (``min("3", 10)`` failed inside the tool)."""
+    from harbor_clerk.llm.tools import execute_tool
+
+    seen = []
+
+    async def recording(**kwargs):
+        seen.append(kwargs)
+        return "{}"
+
+    monkeypatch.setattr(f"harbor_clerk.mcp_server.{function}", recording)
+    assert await execute_tool(tool, arguments, uuid.uuid4()) == "{}"
+    assert seen and {k: seen[0][k] for k in expected} == expected
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "message"),
+    [
+        pytest.param(
+            "expand_context",
+            {"chunk_id": "c", "n": "three"},
+            "Invalid arguments for expand_context: n: Input should be a valid integer, unable to parse string as an "
+            "integer",
+            id="in-the-tool",
+        ),
+        pytest.param(
+            "documents_by_date",
+            {"direction": "earliest", "after": 2024},
+            "Invalid arguments for documents_by_date: after: Input should be a valid string",
+            id="date-not-a-string",
+        ),
+        pytest.param(
+            "search_documents",
+            {"query": "x", "k": "five"},
+            "Invalid arguments for search_documents: k: Input should be a valid integer, unable to parse string as "
+            "an integer",
+            id="in-the-mapper",
+        ),
+        pytest.param(
+            "search_documents", {"k": 3}, "Invalid arguments for search_documents: missing query", id="missing"
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_wrongly_typed_argument_is_named_for_the_model(monkeypatch, caplog, tool, arguments, message):
+    """A value the tool's type refuses is named, with the reason, before the call: in the tool (``n``), before
+    ``.strip()`` on an int (``after``), or where the mapper computes with it (``min("five", k)``). None of these is
+    logged as a server fault."""
+    from harbor_clerk.llm.tools import execute_tool
+
+    async def never(**_kwargs):
+        raise AssertionError("the tool must not be called")
+
+    for function in ("kb_expand_context", "kb_documents_by_date", "kb_search"):
+        monkeypatch.setattr(f"harbor_clerk.mcp_server.{function}", never)
+    with caplog.at_level(logging.ERROR):
+        result = await execute_tool(tool, arguments, uuid.uuid4())
+    assert json.loads(result)["error"] == message
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 
 @pytest.mark.asyncio
@@ -596,6 +686,37 @@ async def test_an_mcp_argument_validation_error_keeps_its_message():
     finally:
         _mcp_principal.reset(token)
     assert "validation error for kb_searchArguments" in str(raised.value) and "(ref " not in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_a_validation_error_inside_an_mcp_tool_is_a_reference(raising_mcp_tool, caplog):
+    """Only FastMCP's validation of the caller's arguments keeps its text. A pydantic ValidationError the tool body
+    raises (validating a row, say) quotes the values it refused, so it is a server fault reported by reference."""
+    from mcp.server.fastmcp.exceptions import ToolError
+    from pydantic import BaseModel, ValidationError
+
+    from harbor_clerk.mcp_server import _mcp_principal, mcp
+
+    class Row(BaseModel):
+        page_count: int
+
+    try:
+        Row.model_validate({"page_count": SECRET})
+    except ValidationError as exc:
+        row_error = exc
+    name, box = raising_mcp_tool
+    box["exc"] = row_error
+    token = _mcp_principal.set(Principal(type="user", id=uuid.uuid4(), role="admin"))
+    try:
+        with caplog.at_level(logging.ERROR, logger="harbor_clerk.mcp_server"), pytest.raises(ToolError) as raised:
+            await mcp.call_tool(name, {})
+    finally:
+        _mcp_principal.reset(token)
+    text = str(raised.value)
+    assert SECRET not in text
+    match = re.fullmatch(rf"Error executing tool {name}: failed \(ref ([0-9a-f]{{8}})\)", text)
+    assert match, text
+    _logged_under(caplog, match.group(1))
 
 
 @pytest.mark.asyncio
@@ -669,3 +790,34 @@ async def test_an_mcp_tool_reports_an_os_permission_error_as_a_reference(raising
     match = re.fullmatch(rf"Error executing tool {name}: failed \(ref ([0-9a-f]{{8}})\)", text)
     assert match, text
     _logged_under(caplog, match.group(1))
+
+
+@pytest.mark.parametrize(
+    ("function", "arguments", "message"),
+    [
+        pytest.param("kb_search", {"query": "x", "doc_ids": [5]}, "doc_ids is not a valid id: '5'", id="search"),
+        pytest.param(
+            "kb_find_all", {"query": "x", "doc_ids": ["Lease"]}, "doc_ids is not a valid id: 'Lease'", id="find-all"
+        ),
+        pytest.param(
+            "kb_batch_search", {"queries": ["x"], "doc_ids": [None]}, "doc_ids is not a valid id: 'None'", id="batch"
+        ),
+        pytest.param(
+            "kb_batch_search", {"queries": ["x"], "doc_id": "Lease"}, "doc_id is not a valid id: 'Lease'", id="batch-id"
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_malformed_element_of_doc_ids_is_named(function, arguments, message):
+    """``doc_ids`` elements go through the same parse as ``doc_id``: a non-string element (an int from a chat model)
+    raised a TypeError or AttributeError past ``except ValueError``, now reported only as a reference."""
+    import harbor_clerk.mcp_server as mcp_server
+    from harbor_clerk.error_text import ToolInputError
+
+    token = mcp_server._mcp_principal.set(Principal(type="user", id=uuid.uuid4(), role="admin"))
+    try:
+        with pytest.raises(ToolInputError) as raised:
+            await asyncio.wait_for(getattr(mcp_server, function)(**arguments), 10)
+    finally:
+        mcp_server._mcp_principal.reset(token)
+    assert str(raised.value) == message

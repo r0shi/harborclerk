@@ -523,8 +523,9 @@ class ScopedFastMCP(FastMCP):
         OSError its path. Authored failures keep their text: a ``PermissionError`` with no errno ("Not
         authenticated", "Admin access required"; an OS one, EACCES, quotes a path), a ``ToolInputError``
         refusing the caller's input, a ``ToolError`` a tool raised itself, and FastMCP's validation of the
-        caller's own arguments. Anything else is a stable code and a reference to the log line with the
-        detail, as the chat tools' results are (``llm/tools.py::execute_tool``)."""
+        caller's own arguments against the tool's argument model. Anything else, a pydantic ValidationError a tool
+        body raised included (its text quotes the values it refused), is a stable code and a reference to the log
+        line with the detail, as the chat tools' results are (``llm/tools.py::execute_tool``)."""
         from mcp.server.fastmcp.exceptions import ToolError
         from pydantic import ValidationError
 
@@ -533,7 +534,18 @@ class ScopedFastMCP(FastMCP):
         except ToolError as exc:
             cause = exc.__cause__
             authored_permission = isinstance(cause, PermissionError) and cause.errno is None
-            if cause is None or authored_permission or isinstance(cause, (ToolInputError, ToolError, ValidationError)):
+            tool = self._tool_manager.get_tool(name)
+            arguments_refused = (
+                isinstance(cause, ValidationError)
+                and tool is not None
+                and cause.title == tool.fn_metadata.arg_model.__name__
+            )
+            if (
+                cause is None
+                or authored_permission
+                or arguments_refused
+                or isinstance(cause, (ToolInputError, ToolError))
+            ):
                 raise
             ref = public_error(cause, what=f"MCP tool {log_safe(name)}", log=logger, traceback=True)
             raise ToolError(f"Error executing tool {name}: {ref}") from cause
@@ -1110,10 +1122,7 @@ async def kb_search(
     if doc_ids is not None:
         if len(doc_ids) > 50:
             return json.dumps({"error": "doc_ids limited to 50 entries"})
-        try:
-            parsed_doc_ids = [uuid.UUID(d) for d in doc_ids]
-        except ValueError:
-            return json.dumps({"error": "Invalid UUID in doc_ids"})
+        parsed_doc_ids = [_parse_uuid(d, "doc_ids") for d in doc_ids]
 
     # Parse dates
     parsed_after = None
@@ -1410,10 +1419,7 @@ async def kb_find_all(
     if doc_ids is not None:
         if len(doc_ids) > 50:
             return json.dumps({"error": "doc_ids limited to 50 entries"})
-        try:
-            parsed_doc_ids = [uuid.UUID(d) for d in doc_ids]
-        except ValueError:
-            return json.dumps({"error": "Invalid UUID in doc_ids"})
+        parsed_doc_ids = [_parse_uuid(d, "doc_ids") for d in doc_ids]
 
     # Parse dates
     parsed_after = None
@@ -1619,20 +1625,14 @@ async def kb_batch_search(
     if doc_id is not None and doc_ids is not None:
         return json.dumps({"error": "Cannot specify both doc_id and doc_ids"})
 
-    try:
-        did = uuid.UUID(doc_id) if doc_id else None
-    except ValueError:
-        return json.dumps({"error": f"Invalid UUID for doc_id: {doc_id}"})
+    did = _parse_uuid(doc_id, "doc_id") if doc_id else None
 
     # Parse doc_ids
     parsed_doc_ids = None
     if doc_ids is not None:
         if len(doc_ids) > 50:
             return json.dumps({"error": "doc_ids limited to 50 entries"})
-        try:
-            parsed_doc_ids = [uuid.UUID(d) for d in doc_ids]
-        except ValueError:
-            return json.dumps({"error": "Invalid UUID in doc_ids"})
+        parsed_doc_ids = [_parse_uuid(d, "doc_ids") for d in doc_ids]
 
     # Parse dates
     parsed_after = None

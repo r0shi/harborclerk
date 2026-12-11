@@ -247,8 +247,9 @@ async def search(
             job_issue=body.job_issue,
         )
     except ToolInputError as exc:
-        # The input refused, in words for the caller. Any other ValueError (asyncpg's DataError is one) is not
-        # authored and is not a 422 to echo: it is a server error, logged, not returned (CWE-209).
+        # The input refused, in words for the caller. Any other ValueError is not authored and is not a 422 to
+        # echo: it is a server error, logged, not returned (CWE-209). Defence in depth: a database error arrives as
+        # SQLAlchemy's DBAPIError, not a ValueError, so this guards a ValueError raised below the search.
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
     has_more = body.offset + body.k < result.total_candidates
@@ -409,8 +410,9 @@ async def search_find_all(
             key_max_snippet_chars=snippet_cap(principal),
         )
     except ToolInputError as exc:
-        # The input refused, in words for the caller. Any other ValueError (asyncpg's DataError is one) is not
-        # authored and is not a 422 to echo: it is a server error, logged, not returned (CWE-209).
+        # The input refused, in words for the caller. Any other ValueError is not authored and is not a 422 to
+        # echo: it is a server error, logged, not returned (CWE-209). Defence in depth: a database error arrives as
+        # SQLAlchemy's DBAPIError, not a ValueError, so this guards a ValueError raised below the search.
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
     source_context = (
