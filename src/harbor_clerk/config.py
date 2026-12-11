@@ -3,6 +3,7 @@ import logging
 import os
 import tempfile
 import threading
+from contextlib import contextmanager
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -247,14 +248,15 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _chunk_overlap_under_half_target(self) -> "Settings":
-        """Clamp the chunk settings into range (#916), unless `_apply_to` is mid-overlay.
+        """Clamp the chunk settings into range (#916), unless the clamp is held.
 
-        Runs at construction and on every validated assignment. The overlay
-        assigns its keys one at a time, and a pair valid together can be out of
-        range key by key (a smaller target against the old overlap), so it
-        defers the clamp and applies it once at the end.
+        Runs at construction and on every validated assignment. The pair must
+        be judged as it finally is: `get_settings` holds the clamp across the
+        environment and the config.json overlay (an env overlap that the
+        file's target makes valid is kept), and `_apply_to` across its
+        one-by-one assignments; each clamps once when it is done.
         """
-        if not getattr(_chunk_clamp_deferred, "active", False):
+        if not getattr(_chunk_clamp_held, "depth", 0):
             _clamp_chunk_overlap(self)
         return self
 
@@ -276,10 +278,19 @@ class Settings(BaseSettings):
         return value
 
 
-# Set by `_apply_to` while it assigns config.json keys one by one (see
+# How many callers are holding the chunk clamp back on this thread (see
 # `Settings._chunk_overlap_under_half_target`). Thread-local: the refreshers
 # overlay from several threads.
-_chunk_clamp_deferred = threading.local()
+_chunk_clamp_held = threading.local()
+
+
+@contextmanager
+def _holding_chunk_clamp():
+    _chunk_clamp_held.depth = getattr(_chunk_clamp_held, "depth", 0) + 1
+    try:
+        yield
+    finally:
+        _chunk_clamp_held.depth -= 1
 
 
 def _clamp_chunk_overlap(settings: Settings) -> None:
@@ -327,8 +338,10 @@ def get_settings() -> Settings:
         # observer), so one of them would silently get env-only values.
         global _context_tokens_rejected
         _context_tokens_rejected = False
-        settings = Settings()
-        _apply_to(settings)
+        with _holding_chunk_clamp():
+            settings = Settings()
+            _apply_to(settings)
+        _clamp_chunk_overlap(settings)  # once, on the pair in effect after the overlay
         _check_compose_context(settings)
         configured_model_id = settings.llm_model_id
         _apply_model_file(settings)
@@ -596,12 +609,9 @@ def _apply_to(settings: Settings, only: set[str] | None = None) -> None:
     if not data:
         return
 
-    _chunk_clamp_deferred.active = True
-    try:
+    with _holding_chunk_clamp():
         _assign_overlay(settings, data, only)
-    finally:
-        _chunk_clamp_deferred.active = False
-    _clamp_chunk_overlap(settings)
+    _clamp_chunk_overlap(settings)  # the pair in effect now; idempotent under get_settings' own
 
 
 def _assign_overlay(settings: Settings, data: dict, only: set[str] | None) -> None:

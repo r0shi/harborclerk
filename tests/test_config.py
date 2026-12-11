@@ -314,3 +314,42 @@ def test_config_json_applies_a_pair_valid_together_in_either_order(monkeypatch, 
     s = _overlay(monkeypatch, tmp_path, payload)
     assert (s.chunk_target_size, s.chunk_overlap) == (payload["chunk_target_size"], payload["chunk_overlap"])
     assert "not under half" not in caplog.text
+
+
+# The environment and config.json layer: the clamp judges the pair in effect after both.
+
+
+def _effective(monkeypatch, tmp_path, payload: dict, **env):
+    import json
+
+    from harbor_clerk import config as _config
+
+    config_file = tmp_path / "config.json"
+    config_file.write_text(json.dumps(payload))
+    for name in ("CHUNK_TARGET_SIZE", "CHUNK_OVERLAP"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, str(value))
+    monkeypatch.setenv("NATIVE_CONFIG_FILE", str(config_file))
+    monkeypatch.setattr(_config, "_settings", None)
+    s = _config.get_settings()
+    return s.chunk_target_size, s.chunk_overlap
+
+
+def test_an_env_overlap_that_the_config_json_target_makes_valid_is_kept(monkeypatch, tmp_path, caplog):
+    assert _effective(monkeypatch, tmp_path, {"chunk_target_size": 1600}, CHUNK_OVERLAP=600) == (1600, 600)
+    assert "not under half" not in caplog.text
+
+
+def test_an_env_target_that_the_config_json_overlap_fits_is_kept(monkeypatch, tmp_path, caplog):
+    assert _effective(monkeypatch, tmp_path, {"chunk_overlap": 50}, CHUNK_TARGET_SIZE=200) == (200, 50)
+    assert "not under half" not in caplog.text
+
+
+def test_a_config_json_target_too_small_for_the_env_overlap_clamps_naming_the_values_in_effect(
+    monkeypatch, tmp_path, caplog
+):
+    got = _effective(monkeypatch, tmp_path, {"chunk_target_size": 1000}, CHUNK_TARGET_SIZE=1600, CHUNK_OVERLAP=600)
+    assert got == (1000, 499)
+    assert "chunk_overlap=600 is not under half of chunk_target_size=1000" in caplog.text
+    assert "chunk_target_size=1600" not in caplog.text, "a warning about a target that is not in effect"
