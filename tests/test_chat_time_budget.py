@@ -694,13 +694,15 @@ async def test_a_cut_during_a_keepalive_cancels_the_fetch_before_the_response_is
     ],
 )
 @pytest.mark.asyncio
-async def test_a_reset_mid_stream_ends_the_chat_like_a_lost_server(
+async def test_a_reset_mid_answer_keeps_the_streamed_text_and_says_the_connection_was_lost(
     db_session, admin_user, chat_session_factory, monkeypatch, exc
 ):
     """A swap or a crash while llama-server is writing resets the connection: httpx raises ``ReadError`` (or
-    ``RemoteProtocolError``) from the line iterator, not ``ConnectError``. The generator must end the way it ends for
-    a refused connection, with an error event, a stored message and a ``done``, rather than let the exception out and
-    drop the stream."""
+    ``RemoteProtocolError``) from the line iterator, not ``ConnectError``. The generator must not let the exception
+    out and drop the stream (#690), and the text the user watched arrive is the start of the answer, not something to
+    replace with "the server is not running, activate a model" (#758): it is kept, a note says the connection was lost
+    mid-answer, and the stream shows exactly what is stored, with no error event (the client would replace the text
+    with it)."""
     from sqlalchemy import select
 
     from harbor_clerk.models.chat_message import ChatMessage
@@ -711,14 +713,76 @@ async def test_a_reset_mid_stream_ends_the_chat_like_a_lost_server(
         raise exc
 
     client, _ = _mock_client([[_chunk(content="The Q3 contract"), "data: [DONE]"]], on_line=reset_after_first_token)
-    _, done, _ = await _drive(conv.conversation_id, admin_user, client, _Clock(), monkeypatch, budget=0.0)
+    events: list = []
+    text, done, _ = await _drive(
+        conv.conversation_id, admin_user, client, _Clock(), monkeypatch, budget=0.0, events_out=events
+    )
     assert done["type"] == "done", "the generator finished instead of raising"
+    assert not [e for e in events if e.get("type") == "error"], "an error event replaces the streamed text"
     stored = (
         (
             await db_session.execute(
                 select(ChatMessage)
                 .where(ChatMessage.conversation_id == conv.conversation_id, ChatMessage.role == "assistant")
                 .order_by(ChatMessage.created_at, ChatMessage.seq)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(stored) == 1 and stored[0].content == text, "the stored message is what the stream showed"
+    assert text.startswith("The Q3 contract\n\n_The model server failed while the answer was being written")
+    assert "connection to it was lost mid-answer" in text and "not running" not in text
+    assert "activate a model" not in text
+    assert done["message_id"] == str(stored[0].message_id)
+
+
+@pytest.mark.asyncio
+async def test_a_reset_mid_answer_reads_as_a_failed_server_to_the_harness(
+    db_session, admin_user, chat_session_factory, monkeypatch
+):
+    """The note opens with a lead the eval harness knows: a cut answer is not judged as a whole one."""
+    from scripts.test_corpora.runner.quality import classify_answer
+
+    conv = await _conversation(db_session, admin_user)
+
+    def reset(n, i):
+        raise httpx.ReadError("Connection reset by peer")
+
+    client, _ = _mock_client([[_chunk(content="The Q3 contract cost"), "data: [DONE]"]], on_line=reset)
+    text, _, _ = await _drive(conv.conversation_id, admin_user, client, _Clock(), monkeypatch, budget=0.0)
+    assert classify_answer(text) == ("empty", "completed with the app's fallback (the model server failed)")
+
+
+@pytest.mark.asyncio
+async def test_a_reset_before_any_text_keeps_the_lost_server_error(
+    db_session, admin_user, chat_session_factory, monkeypatch
+):
+    """Nothing was watched arriving (blank content, as a reasoning parser streams once it strips a think tag, is not
+    text): the turn ends as a refused connection does, with today's error, stored and on the stream."""
+    from sqlalchemy import select
+
+    from harbor_clerk.models.chat_message import ChatMessage
+
+    conv = await _conversation(db_session, admin_user)
+
+    def reset(n, i):
+        raise httpx.ReadError("Connection reset by peer")
+
+    client, _ = _mock_client([[_chunk(content="\n\n"), "data: [DONE]"]], on_line=reset)
+    events: list = []
+    _, done, _ = await _drive(
+        conv.conversation_id, admin_user, client, _Clock(), monkeypatch, budget=0.0, events_out=events
+    )
+    assert done["type"] == "done"
+    errors = [e for e in events if e.get("type") == "error"]
+    assert errors and errors[-1]["message"].startswith("LLM server is not running")
+    stored = (
+        (
+            await db_session.execute(
+                select(ChatMessage).where(
+                    ChatMessage.conversation_id == conv.conversation_id, ChatMessage.role == "assistant"
+                )
             )
         )
         .scalars()
@@ -753,6 +817,9 @@ async def test_a_reset_during_the_forced_answer_keeps_what_was_streamed_and_fini
     text, done, _ = await _drive(conv.conversation_id, admin_user, client, clock, monkeypatch, budget=300.0)
     assert done["stop_reason"] == "time_budget", "the generator finished instead of raising"
     assert text.startswith("I found"), "what was streamed before the reset is kept"
+    # The same note as a cut in the loop (#758), in place of the stopped-early note: the server cut this answer.
+    assert text.startswith("I found\n\n_The model server failed while the answer was being written (reset the")
+    assert "I stopped after" not in text
 
 
 # ── #742: the forced final answer, when the model thinks, and when it produces nothing ──

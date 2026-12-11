@@ -297,3 +297,100 @@ async def test_outside_compose_research_stores_the_phase_and_the_text(
     async with research_module.async_session_factory() as session:
         state = await session.get(ResearchState, conv.conversation_id)
     assert state.error == stored
+
+
+# --- a server lost mid-answer (#758) ---
+
+MID_REPORT = (
+    "The connection to the model server was lost while the report was being written; "
+    "resume the research to write it again."
+)
+
+
+def _cut_after_one_token(exc: Exception) -> AsyncMock:
+    """A synthesis stream that sends one token and then fails with ``exc``: the server lost while writing."""
+    from unittest.mock import MagicMock
+
+    def make(*_a, **_k):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status = MagicMock()
+
+        async def aiter_lines():
+            yield 'data: {"choices": [{"delta": {"content": "The report begins"}}]}'
+            raise exc
+
+        resp.aiter_lines = aiter_lines
+        resp.aclose = AsyncMock()
+        return resp
+
+    return AsyncMock(side_effect=make)
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        pytest.param(httpx.ReadError("Connection reset by peer"), id="read-reset"),
+        pytest.param(httpx.RemoteProtocolError("peer closed connection"), id="cut"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_outside_compose_research_lost_mid_report_says_so_not_activate_a_model(
+    db_session,
+    admin_user,
+    unscoped_research_state,  # noqa: F811
+    mock_research_session_factory,  # noqa: F811
+    exc,
+):
+    """The report had begun: the server was running, so not "select and activate a model". The task is interrupted
+    with its notes, as before, and the stream and state.error say the same thing."""
+    from harbor_clerk.models.research_state import ResearchState
+
+    conv, _ = unscoped_research_state
+    errors = await _research(conv, admin_user, _cut_after_one_token(exc))
+    assert errors and errors[-1]["message"] == MID_REPORT, errors
+    async with research_module.async_session_factory() as session:
+        state = await session.get(ResearchState, conv.conversation_id)
+    assert state.status == "interrupted" and state.error == f"Synthesis failed: {MID_REPORT}"
+
+
+@pytest.mark.asyncio
+async def test_research_lost_mid_report_under_compose_says_the_model_stopped(
+    db_session,
+    admin_user,
+    unscoped_research_state,  # noqa: F811
+    mock_research_session_factory,  # noqa: F811
+    compose,
+):
+    conv, _ = unscoped_research_state
+    errors = await _research(conv, admin_user, _cut_after_one_token(httpx.ReadError("reset")))
+    assert errors and errors[-1]["message"] == MODEL_STOPPED_MESSAGE, errors
+
+
+@pytest.mark.parametrize("deployment", ["native", "compose"])
+@pytest.mark.asyncio
+async def test_ask_lost_mid_answer_keeps_the_text_with_the_deployments_advice(
+    db_session,
+    admin_user,
+    chat_session_factory,  # noqa: F811
+    monkeypatch,
+    deployment,
+):
+    """The note after a cut answer gives the deployment's advice: try again natively, the logs under Compose."""
+    from tests.test_chat_time_budget import _chunk
+
+    if deployment == "compose":
+        monkeypatch.setattr(get_settings(), "hc_deployment", "compose")
+        monkeypatch.setattr(get_settings(), "native_config_file", "")
+
+    def reset(n, i):
+        raise httpx.ReadError("Connection reset by peer")
+
+    conv = await _conversation(db_session, admin_user)
+    client, _ = _mock_client([[_chunk(content="The answer begins"), "data: [DONE]"]], on_line=reset)
+    text, _, _ = await _drive(conv.conversation_id, admin_user, client, _Clock(), monkeypatch, budget=0.0)
+    assert text.startswith("The answer begins\n\n_The model server failed")
+    if deployment == "compose":
+        assert text.endswith(f"{MODEL_STOPPED_MESSAGE}_")
+    else:
+        assert text.endswith("Try again in a moment._") and NOT_RUNNING not in text

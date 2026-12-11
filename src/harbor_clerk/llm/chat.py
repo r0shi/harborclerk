@@ -237,6 +237,27 @@ def _stopped_early_note(spent_seconds: float) -> str:
     return f"\n\n_(I stopped after {minutes} {unit} and answered from what I had found.)_"
 
 
+def _transport_failure(exc: httpx.TransportError) -> str:
+    """How the model server failed a call, in the words the app's sentences use."""
+    if isinstance(exc, httpx.TimeoutException):
+        return "timed out"
+    if isinstance(exc, httpx.ConnectError):
+        return "unreachable"
+    return "reset the connection"
+
+
+def _connection_lost_note(exc: httpx.TransportError) -> str:
+    """The app's note after an answer the model server stopped sending part-way (#758): a swap or a crash while it
+    was writing. What the user watched arrive is kept and this follows it, in the stored message as on the stream.
+    Not the refused connection's advice to activate a model: the server was running. The lead's first words are the
+    harness's (``APP_FALLBACK_LEADS``), so a cut answer is not judged as a whole one."""
+    advice = server_unready_message("Try again in a moment.", exc=exc)
+    return (
+        f"\n\n_The model server failed while the answer was being written ({_transport_failure(exc)}): the "
+        f"connection to it was lost mid-answer, so the answer above is incomplete. {advice}_"
+    )
+
+
 def _nothing_produced_fallback(stop_reason: str | None, server_failure: str | None = None) -> str:
     """The app's words when no answer came from the model, naming why (#742, #712 item 2, #684 item 3).
 
@@ -862,6 +883,7 @@ async def chat_stream(
         deadline = started_at + time_budget if time_budget > 0 else None
         time_exhausted = False
         streamed_prefix = ""  # text the user watched arrive before a cut dropped the tool call beside it
+        lost_mid_answer: httpx.TransportError | None = None  # the server stopped sending an answer part-way (#758)
 
         # Accumulated citations parsed from each tool result. Deduped+attached
         # to the assistant ChatMessage row (``rag_context`` column) and emitted
@@ -1217,8 +1239,23 @@ async def chat_stream(
                     await client_obj.aclose()
 
             except httpx.TransportError as exc:
-                # Connect, timeout, or a reset mid-stream when the server is swapped or crashes while writing: to
-                # the caller these are one event, the server is gone. Anything narrower let a ReadError out of
+                if text_buffer.strip():
+                    # Lost mid-answer (#758): the server was swapped or crashed while writing, after the user had
+                    # watched text arrive. That text is kept, as the forced answer keeps its prefix, and a note
+                    # follows it saying the connection was lost; the stored message and the stream agree. No error
+                    # event: the client would replace the text it shows with it. A tool call being written beside
+                    # the text is dropped, since there is no server left to search with or to force an answer from.
+                    logger.warning(
+                        "Model server lost mid-answer: %s after %d chars (conversation=%s)",
+                        type(exc).__name__,
+                        len(text_buffer),
+                        log_conversation,
+                    )
+                    assistant_content = text_buffer
+                    lost_mid_answer = exc
+                    break
+                # Connect, timeout, or a reset before any text when the server is swapped or crashes: to the
+                # caller these are one event, the server is gone. Anything narrower let a ReadError out of
                 # the generator, so the stream dropped with no error event and no stored message (#690).
                 error_summary = server_unready_message(
                     "LLM server is not running. Select and activate a model in Settings.", exc=exc
@@ -1389,6 +1426,7 @@ async def chat_stream(
             )
             if deadline is not None:
                 outer_deadline = _forced_call_outer_deadline(stopped_at, deadline_prediction)
+            forced_failure: httpx.TransportError | None = None  # the transport error that ended the forced call
             for attempt in range(2):
                 retry_shorter = False  # the server refused the prompt as too long: trim harder and send once more
                 final_payload = {
@@ -1557,12 +1595,8 @@ async def chat_stream(
                 except httpx.TransportError as exc:
                     # A swap or a crash mid-answer resets the connection (#690): that is a lost server too, not a
                     # model that wrote nothing.
-                    if isinstance(exc, httpx.TimeoutException):
-                        server_failure = "timed out"
-                    elif isinstance(exc, httpx.ConnectError):
-                        server_failure = "unreachable"
-                    else:
-                        server_failure = "reset the connection"
+                    server_failure = _transport_failure(exc)
+                    forced_failure = exc
                     logger.warning(
                         "Forced final answer failed: the model server %s (%s) (conversation=%s)",
                         server_failure,
@@ -1597,6 +1631,9 @@ async def chat_stream(
                     assistant_content = reasoning_buffer.strip()
                 yield f"data: {json.dumps({'type': 'token', 'content': assistant_content})}\n\n"
             produced_nothing = not assistant_content.strip()
+            if forced_failure is not None and not produced_nothing:
+                # The forced answer was cut by the server part-way: the same note as a cut in the loop (#758).
+                lost_mid_answer = forced_failure
             if streamed_prefix:
                 # Whatever the forced call produced, or did not: the stored message begins with what was watched.
                 assistant_content = streamed_prefix + assistant_content
@@ -1612,7 +1649,13 @@ async def chat_stream(
             else:
                 assistant_content = fallback
             yield f"data: {json.dumps({'type': 'token', 'content': fallback})}\n\n"
-        if time_exhausted and not produced_nothing and not thought_cut_short:
+        if lost_mid_answer is not None:
+            # The answer says it was cut, in the text the user keeps (#758). It replaces the stopped-early note: an
+            # answer the server cut was not one answered "from what I had found".
+            note = _connection_lost_note(lost_mid_answer)
+            assistant_content += note
+            yield f"data: {json.dumps({'type': 'token', 'content': note})}\n\n"
+        elif time_exhausted and not produced_nothing and not thought_cut_short:
             # The answer says it stopped early, in the text the user keeps (#719).
             note = _stopped_early_note(_now() - started_at)
             assistant_content += note

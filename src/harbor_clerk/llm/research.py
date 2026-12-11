@@ -2070,9 +2070,16 @@ async def research_stream(
                 # A reset mid-stream (server swapped or crashed while writing) must land here too: escaping to the
                 # outer handler called it an unexpected internal error and marked the task failed (#690).
                 logger.error("LLM transport error during synthesis: %s: %r", type(exc).__name__, exc)
-                message = server_unready_message(
-                    "LLM server is not running. Select and activate a model in Settings.", exc=exc
-                )
+                if report_content.strip():
+                    # Lost mid-report (#758): the server was running, so not the advice to activate a model. The
+                    # task is interrupted with its notes, as before, and a resume writes the report again.
+                    default = (
+                        "The connection to the model server was lost while the report was being written; "
+                        "resume the research to write it again."
+                    )
+                else:
+                    default = "LLM server is not running. Select and activate a model in Settings."
+                message = server_unready_message(default, exc=exc)
                 state.status = "interrupted"
                 state.error = _synthesis_error(message)  # the phase, then what the stream shows
                 state.notes = notes
