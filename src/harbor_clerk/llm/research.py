@@ -16,7 +16,7 @@ from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from harbor_clerk.api.scope import UserScope, apply_folder_scope, build_user_scope
@@ -33,6 +33,7 @@ from harbor_clerk.llm.research_prompts import (
 from harbor_clerk.llm.tools import execute_tool
 from harbor_clerk.log_setup import log_safe
 from harbor_clerk.models.chat_message import ChatMessage
+from harbor_clerk.models.chunk import Chunk
 from harbor_clerk.models.conversation import Conversation
 from harbor_clerk.models.document import Document
 from harbor_clerk.models.research_state import ResearchState
@@ -340,6 +341,16 @@ async def _llm_complete(
     return ""
 
 
+_RESPONSE_STARTED = "_harbor_clerk_response_started"
+
+
+def _response_started(exc: BaseException) -> bool:
+    """Whether ``_stream_llm_tokens`` marked this transport error as raised after the model server had begun its
+    response (a line was read): swapped, crashed or stalled while writing (#758), not a server that never
+    answered, whatever it had yielded (a reasoning model's tokens are buffered, not yielded)."""
+    return bool(getattr(exc, _RESPONSE_STARTED, False))
+
+
 async def _stream_llm_tokens(
     client: httpx.AsyncClient,
     url: str,
@@ -396,10 +407,12 @@ async def _stream_llm_tokens(
 
     content_emitted_chars = 0
     reasoning_buffer: list[str] = []
+    started = False
     try:
         response_obj.raise_for_status()
         report_llm_success()
         async for line in response_obj.aiter_lines():
+            started = True
             if not line.startswith("data: "):
                 continue
             data = line[6:].strip()
@@ -434,6 +447,12 @@ async def _stream_llm_tokens(
                 len(joined),
             )
             yield joined
+    except httpx.TransportError as exc:
+        if started:
+            # Marked, not wrapped: the original's class (a ReadTimeout is a stall, a ReadError a reset) still says
+            # how the server failed, to error_code and to the message.
+            setattr(exc, _RESPONSE_STARTED, True)
+        raise
     finally:
         await response_obj.aclose()
 
@@ -484,17 +503,42 @@ def _is_plausible_query(q: object) -> bool:
     return len(words) >= 1
 
 
-async def _fetch_document_list(
-    user_id: uuid.UUID | None,
-    user_scope: UserScope | None = None,
-) -> list[dict]:
-    """Get corpus document list for sweep strategy."""
+# How many document titles the sweep strategy's planning prompt lists, how long each may be, and how long the
+# whole list may be. A title is data from the corpus, a mail subject among them (third-party text): bounded, so
+# no title, nor the list, can crowd the question out of a small context (#921).
+_SWEEP_DOC_LIST_LIMIT = 50
+_SWEEP_TITLE_MAX_CHARS = 120
+_SWEEP_DOC_LIST_MAX_CHARS = 3000
+
+
+async def _fetch_document_list(user_scope: UserScope | None = None) -> list[dict]:
+    """The titles the sweep strategy's planning prompt lists: distinct, non-blank titles of active documents that
+    search can find (at least one chunk), within the folder scope.
+
+    A document is ``active``, ``deleted`` (by the user, ``api/routes/documents.py``, or its mail label gone,
+    ``mail/document_lifecycle.py``) or ``removed`` (its watched file gone, ``watcher/visibility.py``). This
+    read ``"ready"``, which none ever is, so the list was always empty and the sweep planned from the topic
+    summary alone (#921). Only documents with a chunk: search (``hybrid_search``) filters on ``status`` alone, so a
+    document that failed after chunking (entities, embedding, finalize) is still found by keyword, while one still
+    ingesting before its chunks, or failed before them, is found by nothing. A title listed once: every subject-less
+    message is ``(no subject)``, which sorts first and filled the list. Blank titles are left out before the cap, so
+    they take no slot of it."""
     async with async_session_factory() as session:
-        query = select(Document.doc_id, Document.title).where(Document.status == "ready").order_by(Document.title)
+        query = (
+            select(Document.title)
+            .where(
+                Document.status == "active",
+                select(Chunk.chunk_id).where(Chunk.doc_id == Document.doc_id).exists(),
+                func.trim(Document.title) != "",
+            )
+            .distinct()
+            .order_by(Document.title)
+            .limit(_SWEEP_DOC_LIST_LIMIT)
+        )
         if user_scope and user_scope.folder_ids:
             query = apply_folder_scope(query, user_scope.folder_ids)
         result = await session.execute(query)
-        return [{"doc_id": str(row.doc_id), "title": row.title} for row in result.all()]
+        return [{"title": title} for title in result.scalars().all()]
 
 
 _COMPARATIVE_QUESTION_RE = re.compile(
@@ -561,6 +605,28 @@ def _build_synthesis_messages(user_question: str, notes: str) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 
+def _sweep_title_block(doc_list: list[dict]) -> str:
+    """The planning prompt's list of titles: one line each, whitespace collapsed (a subject's line break would
+    read as another entry), each once, each cut at ``_SWEEP_TITLE_MAX_CHARS``, and whole lines only up to
+    ``_SWEEP_DOC_LIST_MAX_CHARS`` in all."""
+    lines: list[str] = []
+    seen: set[str] = set()
+    total = 0
+    for doc in doc_list[:_SWEEP_DOC_LIST_LIMIT]:
+        title = " ".join(str(doc.get("title") or "").split())
+        if not title or title in seen:
+            continue
+        seen.add(title)
+        if len(title) > _SWEEP_TITLE_MAX_CHARS:
+            title = title[: _SWEEP_TITLE_MAX_CHARS - 1].rstrip() + "…"
+        line = f"- {title}"
+        if total + len(line) + 1 > _SWEEP_DOC_LIST_MAX_CHARS:
+            break
+        lines.append(line)
+        total += len(line) + 1
+    return "\n".join(lines)
+
+
 async def _plan_queries(
     client: httpx.AsyncClient,
     url: str,
@@ -575,8 +641,9 @@ async def _plan_queries(
     if topic_hint:
         user_content += f"\n\nCorpus topics:\n{topic_hint}"
     if doc_list:
-        doc_text = "\n".join(f"- {d['title']}" for d in doc_list[:50])
-        user_content += f"\n\nDocuments in corpus:\n{doc_text}"
+        doc_text = _sweep_title_block(doc_list)
+        if doc_text:
+            user_content += f"\n\nDocuments in corpus:\n{doc_text}"
     # The LLM is the sole query source now (corpus seeding removed); ask it
     # for the full budget — it is a far better generator than the deleted
     # entity-concatenation, and _is_plausible_query still filters junk.
@@ -1546,9 +1613,7 @@ async def research_stream(
                     from harbor_clerk.topics import get_topic_summary
 
                     topic_hint = await get_topic_summary()
-                    doc_list = (
-                        await _fetch_document_list(user_id, user_scope=user_scope) if strategy == "sweep" else None
-                    )
+                    doc_list = await _fetch_document_list(user_scope=user_scope) if strategy == "sweep" else None
 
                     try:
                         call_started = datetime.now(UTC)
@@ -2057,9 +2122,23 @@ async def research_stream(
                 # A reset mid-stream (server swapped or crashed while writing) must land here too: escaping to the
                 # outer handler called it an unexpected internal error and marked the task failed (#690).
                 logger.error("LLM transport error during synthesis: %s: %r", type(exc).__name__, exc)
-                message = server_unready_message(
-                    "LLM server is not running. Select and activate a model in Settings.", exc=exc
-                )
+                if _response_started(exc):
+                    # Lost mid-report (#758): the server had begun to answer (report text, or a reasoning model's
+                    # buffered thinking), so it was running: not the advice to activate a model. The task is
+                    # interrupted with its notes, as before, and a resume writes the report again.
+                    if isinstance(exc, httpx.TimeoutException):
+                        default = (
+                            "The model server stopped responding while the report was being written (timed out); "
+                            "resume the research to write it again."
+                        )
+                    else:
+                        default = (
+                            "The connection to the model server was lost while the report was being written; "
+                            "resume the research to write it again."
+                        )
+                else:
+                    default = "LLM server is not running. Select and activate a model in Settings."
+                message = server_unready_message(default, exc=exc)
                 state.status = "interrupted"
                 state.error = _synthesis_error(message)  # the phase, then what the stream shows
                 state.notes = notes

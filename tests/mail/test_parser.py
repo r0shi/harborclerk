@@ -194,6 +194,16 @@ def test_sanitize_subject_handles_empty_input():
     assert sanitize_subject_for_filename("   ") == "untitled"
 
 
+def test_sanitize_dot_names_become_untitled():
+    """`.` or `..` as an attachment's key segment would name a directory (#853)."""
+    assert sanitize_subject_for_filename("..") == "untitled"
+    assert sanitize_subject_for_filename(".") == "untitled"
+    assert sanitize_subject_for_filename(" .. ") == "untitled"
+    assert sanitize_subject_for_filename("...") == "..."
+    assert sanitize_subject_for_filename(".hidden") == ".hidden"
+    assert sanitize_subject_for_filename(".partial-x.pdf") == "_.partial-x.pdf", "list_objects would hide it"
+
+
 def test_header_preamble_full_block():
     """All five fields render in fixed key:value order, then a blank line."""
     from harbor_clerk.mail.parser import _build_header_preamble

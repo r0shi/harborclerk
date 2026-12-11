@@ -14,6 +14,7 @@ Lifecycle:
 import asyncio
 import logging
 import os
+import select as select_mod
 import signal
 import sys
 import threading
@@ -1390,6 +1391,14 @@ class WatcherDaemon:
         self._threads.clear()
 
 
+def _drain(fd: int) -> None:
+    try:
+        while os.read(fd, 512):
+            pass
+    except BlockingIOError:
+        pass  # drained
+
+
 def main() -> None:
     setup_logging("watcher")
     logger.info("harbor-clerk-watcher starting")
@@ -1401,12 +1410,29 @@ def main() -> None:
         daemon.stop()
         sys.exit(0)
 
-    signal.signal(signal.SIGINT, _shutdown)
-    signal.signal(signal.SIGTERM, _shutdown)
-
-    daemon.start()
+    # The handler runs only on the main thread, and only once that thread is back
+    # in Python: a SIGTERM the kernel hands to an observer or mail thread left a
+    # main thread in time.sleep(60) asleep past both supervisors' 10 s kill, with
+    # daemon.stop() never run (#887). The main thread waits on a pipe that is the
+    # process's wakeup fd instead: CPython's C handler writes it on whichever
+    # thread takes the signal, and the handler runs as soon as select returns.
+    # Restored and closed on the way out, in that order.
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+    previous_wakeup_fd = signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
     try:
-        while True:
-            time.sleep(60)
-    except KeyboardInterrupt:
-        daemon.stop()
+        signal.signal(signal.SIGINT, _shutdown)
+        signal.signal(signal.SIGTERM, _shutdown)
+
+        daemon.start()
+        try:
+            while True:
+                select_mod.select([wake_r], [], [], 60)
+                _drain(wake_r)
+        except KeyboardInterrupt:
+            daemon.stop()
+    finally:
+        signal.set_wakeup_fd(previous_wakeup_fd)
+        os.close(wake_r)
+        os.close(wake_w)

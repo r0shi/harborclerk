@@ -15,6 +15,47 @@ logger = logging.getLogger(__name__)
 # Temporary files of FilesystemBackend.put_new_object; never listed as objects.
 PARTIAL_PREFIX = ".partial-"
 
+# Segments that do not name a file of their own: empty (a leading, doubled or
+# trailing `/`), `.` and `..` (#853).
+_NON_FILE_SEGMENTS = frozenset({"", ".", ".."})
+
+
+def is_safe_key(key: str) -> bool:
+    """A key the filesystem backend maps to a file inside the bucket directory: the one rule.
+
+    No empty segment between slashes (which also refuses the empty key and a
+    leading, doubled or trailing `/`), and no `.` or `..` segment. Only `/`
+    separates segments; a backslash is an ordinary character. Used by
+    `FilesystemBackend._path`, by every key builder (through
+    `safe_object_name`) and by the MinIO copy tool.
+    """
+    return all(part not in _NON_FILE_SEGMENTS for part in key.split("/"))
+
+
+def safe_object_name(name: str | None, fallback: str = "file") -> str:
+    """The last path component of ``name``, usable as a storage key's final segment.
+
+    Every key ends in a name from outside (an upload's filename, a mail
+    attachment's). ``os.path.basename`` drops any directory part but leaves
+    ``.`` and ``..``, which would make the key name a directory; those, and an
+    empty result, become ``fallback`` (#853). A name starting with
+    ``PARTIAL_PREFIX`` gets a leading ``_``: such a file is an unfinished
+    write to `list_objects` and `remove_partials`, which would hide or delete it.
+    """
+    base = os.path.basename(name or "")
+    if not is_safe_key(base):
+        return fallback
+    return "_" + base if base.startswith(PARTIAL_PREFIX) else base
+
+
+class StorageKeyRefused(FileNotFoundError, ValueError):
+    """A key `FilesystemBackend._path` refuses: it names no object (#853).
+
+    A FileNotFoundError, as a missing object is, so a stage that reads it fails
+    "unreadable" (`document_failure`), and a ValueError for the callers that
+    catch the refusal as one.
+    """
+
 
 class StorageResponse:
     """Wrapper providing a consistent interface for retrieved objects."""
@@ -161,8 +202,50 @@ class FilesystemBackend(StorageBackend):
         settings = get_settings()
         self._base = Path(settings.storage_path).expanduser()
 
+    def _bucket_root(self, bucket: str) -> Path:
+        """The bucket's directory under the storage base.
+
+        A bucket may have several segments (``MINIO_BUCKET=harbor/originals``
+        is a nested directory, as it always was), and a trailing ``/`` is
+        dropped (``harbor/originals/`` names the same directory). A leading
+        ``/`` is refused, not re-rooted: before #853 it named that absolute
+        directory, so reading it under the base instead would look for the
+        stored originals in the wrong place and every read would quietly miss.
+        What is left must pass `is_safe_key`: no empty interior, ``.`` or
+        ``..`` segment. Raises ValueError for a refused bucket (#853).
+        """
+        if bucket.startswith("/"):
+            raise ValueError(
+                f"storage bucket (MINIO_BUCKET) must be relative to STORAGE_PATH, not absolute: {bucket!r}"
+            )
+        name = bucket.rstrip("/")
+        if not is_safe_key(name):
+            raise ValueError(f"storage bucket has an empty, '.' or '..' segment: {bucket!r}")
+        return self._base / name
+
     def _path(self, bucket: str, key: str) -> Path:
-        return self._base / bucket / key
+        """The file for ``key``, which must lie strictly inside the bucket directory, lexically.
+
+        Buckets and keys are written by the server, but both are checked here
+        too (#853): the bucket as `_bucket_root` takes it, the key by
+        `is_safe_key` (no empty, ``.`` or ``..`` segment, so it cannot be
+        absolute). The normalised path must then lie under the bucket directory.
+        Raises `StorageKeyRefused` (a FileNotFoundError and a ValueError) for a
+        refused key, ValueError for a refused bucket.
+
+        Lexical, not resolved: a symlink inside the bucket is followed, as it
+        always was, so a subdirectory moved to another volume and linked back
+        keeps working. What a symlink in storage points at is the operator's
+        choice; no key can name a path outside the bucket by itself.
+        """
+        root = self._bucket_root(bucket)
+        if not is_safe_key(key):
+            raise StorageKeyRefused(f"storage key has an empty, '.' or '..' segment: {key!r}")
+        path = root / key
+        normalised, normal_root = os.path.normpath(path), os.path.normpath(root)
+        if normalised == normal_root or not Path(normalised).is_relative_to(normal_root):
+            raise StorageKeyRefused(f"storage key lies outside its bucket: {key!r}")
+        return path
 
     def put_object(
         self,
@@ -228,7 +311,7 @@ class FilesystemBackend(StorageBackend):
 
     def remove_partials(self, bucket: str) -> int:
         """Delete `.partial-*` files an interrupted put_new_object left behind. Returns how many."""
-        root = self._base / bucket
+        root = self._bucket_root(bucket)
         if not root.is_dir():
             return 0
         removed = 0
@@ -239,10 +322,13 @@ class FilesystemBackend(StorageBackend):
         return removed
 
     def object_exists(self, bucket: str, key: str) -> bool:
-        return self._path(bucket, key).is_file()
+        try:
+            return self._path(bucket, key).is_file()
+        except ValueError:
+            return False  # a key `_path` refuses names no object
 
     def location(self, bucket: str) -> str:
-        return str((self._base / bucket).resolve())
+        return str(self._bucket_root(bucket).resolve())
 
     def get_object(self, bucket: str, key: str) -> StorageResponse:
         path = self._path(bucket, key)
@@ -267,7 +353,7 @@ class FilesystemBackend(StorageBackend):
         if path.is_file():
             path.unlink()
             # Clean up empty parent dirs up to bucket root
-            bucket_root = self._base / bucket
+            bucket_root = self._bucket_root(bucket)
             parent = path.parent
             while parent != bucket_root:
                 try:
@@ -282,7 +368,7 @@ class FilesystemBackend(StorageBackend):
         prefix: str = "",
         recursive: bool = False,
     ) -> list[dict]:
-        bucket_root = self._base / bucket
+        bucket_root = self._bucket_root(bucket)
         search_root = bucket_root / prefix if prefix else bucket_root
         if not search_root.exists():
             return []
@@ -297,10 +383,10 @@ class FilesystemBackend(StorageBackend):
         return result
 
     def bucket_exists(self, bucket: str) -> bool:
-        return (self._base / bucket).is_dir()
+        return self._bucket_root(bucket).is_dir()
 
     def ensure_bucket(self, bucket: str) -> None:
-        path = self._base / bucket
+        path = self._bucket_root(bucket)
         path.mkdir(parents=True, exist_ok=True)
         logger.info("Ensured storage directory: %s", path)
 

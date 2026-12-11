@@ -13,7 +13,9 @@ from urllib.parse import urlparse
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, field_validator
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import any_, bindparam, delete, func, select, text
+from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -1217,6 +1219,31 @@ async def recompute_topics_endpoint(
     return {"status": "started", "message": "Topic computation running in background. Check /stats/topics for results."}
 
 
+async def _lock_documents_with_active_jobs(session: AsyncSession) -> list[uuid.UUID]:
+    """Lock (FOR NO KEY UPDATE), in doc_id order, every active document with a queued or running job of its generation."""
+    active_job = (
+        select(IngestionJob.job_id)
+        .where(
+            IngestionJob.doc_id == Document.doc_id,
+            IngestionJob.status.in_([JobStatus.queued, JobStatus.running]),
+            IngestionJob.pipeline_seq == Document.pipeline_seq,
+        )
+        .exists()
+    )
+    result = await session.execute(
+        select(Document.doc_id)
+        .where(Document.status == "active", active_job)
+        .order_by(Document.doc_id)
+        .with_for_update(key_share=True)
+    )
+    return list(result.scalars().all())
+
+
+def _locked_doc_ids_param(doc_ids: list[uuid.UUID]):
+    """``doc_ids`` as one ``uuid[]`` bind parameter, however many there are."""
+    return bindparam("locked_doc_ids", value=doc_ids, type_=ARRAY(PG_UUID(as_uuid=True)))
+
+
 @router.post("/system/clear-queue")
 async def clear_queue(
     admin: Principal = Depends(require_admin),
@@ -1227,11 +1254,22 @@ async def clear_queue(
     Use when the queue is in a bad state from bugs/restarts and needs a clean slate.
     Does NOT delete documents or re-trigger ingestion — just clears stuck jobs.
     """
+    # Lock the affected documents first, in a fixed order, before any job row
+    # (worker.pipeline.DOC_BEFORE_JOB_LOCK_ORDER): the job updates below
+    # autoflush before the documents are written. Only the locked documents'
+    # jobs are cancelled: a job queued after the lock (an advance enqueuing the
+    # next stage) belongs to a document this transaction does not hold. The
+    # ids go as one uuid[] parameter: an expanding IN sends one bind parameter
+    # per id, and asyncpg refuses more than 32767, which is the backlog this
+    # route exists to clear.
+    locked_doc_ids = await _lock_documents_with_active_jobs(session)
+
     # Cancel all queued/running jobs
     result = await session.execute(
         select(IngestionJob)
         .join(Document, Document.doc_id == IngestionJob.doc_id)
         .where(
+            IngestionJob.doc_id == any_(_locked_doc_ids_param(locked_doc_ids)),
             Document.status == "active",
             IngestionJob.status.in_([JobStatus.queued, JobStatus.running]),
             IngestionJob.pipeline_seq == Document.pipeline_seq,

@@ -6,6 +6,7 @@ async panic_on_sentinel_mismatch. We patch _check_sentinel so the test runs with
 an event loop conflict, and verify it is called before the polling loop starts.
 """
 
+import os
 import sys
 from unittest.mock import MagicMock, patch
 
@@ -40,6 +41,13 @@ def test_worker_main_calls_sentinel_check():
         patch.object(entry, "claim_next_job", side_effect=shutdown_side_effect),
         patch.object(entry, "_wait_for_notify"),
         patch.object(sys, "argv", ["harbor-clerk-worker", "--queues", "io"]),
+        # Nothing main() does to this process outlives the test: no logging handlers, TMPDIR
+        # rewrite, tessdata setup or native log file, and its SHUTDOWN_GRACE_SECONDS is rewound.
+        patch("harbor_clerk.log_setup.setup_logging"),
+        patch.object(entry, "_resolve_tmpdir_symlinks"),
+        patch("harbor_clerk.lang_packs.tesseract_setup.setup_unified_tessdata_dir"),
+        patch.dict(os.environ, {"NATIVE_CONFIG_FILE": ""}),
+        patch.object(entry, "SHUTDOWN_GRACE_SECONDS", entry.SHUTDOWN_GRACE_SECONDS),
     ):
         original_shutdown = entry._shutdown
         entry._shutdown = False

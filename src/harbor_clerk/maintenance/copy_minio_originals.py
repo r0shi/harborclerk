@@ -34,7 +34,7 @@ import sys
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from harbor_clerk.storage import StorageBackend
+from harbor_clerk.storage import StorageBackend, is_safe_key
 
 if TYPE_CHECKING:
     from harbor_clerk.storage import FilesystemBackend
@@ -54,13 +54,8 @@ class CopyReport:
 
 
 def _safe_key(key: str) -> bool:
-    """A key the filesystem backend maps inside the bucket directory.
-
-    No empty segment between slashes (which also refuses the empty key and a
-    leading, doubled or trailing `/`), and no `.` or `..` segment. Only `/`
-    separates segments; a backslash is an ordinary character.
-    """
-    return all(part not in ("", ".", "..") for part in key.split("/"))
+    """A key the filesystem backend maps inside the bucket directory (`storage.is_safe_key`)."""
+    return is_safe_key(key)
 
 
 def copy_originals(source: StorageBackend, destination: FilesystemBackend, bucket: str) -> CopyReport:

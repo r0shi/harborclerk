@@ -117,6 +117,22 @@ def claim_superseded(doc_id: uuid.UUID, stage: JobStage, job_started_at) -> bool
     return job_started_at != claim[2]
 
 
+# Lock order (#865): a transaction that writes both a document row and one of
+# its job rows locks the document row first. `_mark_stage_done` holds the row
+# across its given-up check, so a writer taking a job row first and then the
+# document (an autoflush of job changes before a document read, or a job
+# SELECT ... FOR UPDATE) could deadlock against it. Followed by
+# `_mark_stage_done`, `cancel_doc_jobs`, `worker/entry.py`'s
+# `_record_job_failure` and `_record_embed_unavailable_job`, and the
+# clear-queue route; a single flush of both orders them so already
+# (documents before ingestion_jobs, by the foreign key). `claim_next_job`
+# locks both with SKIP LOCKED and never waits. A document lock is FOR NO KEY
+# UPDATE (`with_for_update(key_share=True)`), the lock an UPDATE takes: plain
+# FOR UPDATE also waits on the KEY SHARE an insert referencing the document
+# holds (entities, links, uploads, jobs). A sync helper that takes one runs off
+# the event loop when an async route calls it (`asyncio.to_thread`).
+DOC_BEFORE_JOB_LOCK_ORDER = "documents, then ingestion_jobs"
+
 # stage → (queue_name, timeout_seconds, pipeline_status_while_running)
 STAGE_CONFIG: dict[JobStage, tuple[str, int, PipelineStatus]] = {
     JobStage.extract: ("io", 600, PipelineStatus.extracting),
@@ -172,6 +188,15 @@ EMBED_RETRY_STATE_KEYS = (
     "last_failed_at",
     "retry_exhausted",
 )
+
+
+def stage_gave_up(job: IngestionJob) -> bool:
+    """Whether ``job`` failed for good after spending its retry budget (``retry_exhausted``).
+
+    Distinct from an ordinary failure and from a cancel: the stage was retried
+    on its own schedule and stopped, so nothing but a reprocess runs it again.
+    """
+    return job.status == JobStatus.error and bool((job.metrics or {}).get("retry_exhausted"))
 
 
 def without_embed_retry_state(metrics: dict | None) -> dict:
@@ -725,6 +750,15 @@ def advance_pipeline(doc_id: uuid.UUID) -> None:
             return
 
         # --- Phase 2: Fan-out (entities + embed) + background (summarize) ---
+        # A parallel stage that gave up (its retry budget spent, #862) is
+        # terminal until a human reprocesses, which bumps pipeline_seq (#865).
+        # Re-enqueueing it when its sibling finished wiped the give-up record and
+        # started the budget over. Nothing else of this generation runs either
+        # (finalize can never follow), and the document stays failed.
+        given_up = next((j for j in all_jobs if j.stage in _PARALLEL_STAGES and stage_gave_up(j)), None)
+        if given_up is not None:
+            _keep_given_up_document_failed(session, doc, current_seq, given_up, filename)
+            return
         to_enqueue: list[JobStage] = []
         for stage in _PARALLEL_STAGES:
             if stage in completed or stage in in_flight:
@@ -798,6 +832,45 @@ def advance_pipeline(doc_id: uuid.UUID) -> None:
         session.close()
 
 
+def _given_up_parallel_job(session, doc_id: uuid.UUID, seq: int, *, besides: JobStage) -> IngestionJob | None:
+    """A parallel stage of generation ``seq``, other than ``besides``, that gave up (``stage_gave_up``)."""
+    rows = session.execute(
+        select(IngestionJob).where(
+            IngestionJob.doc_id == doc_id,
+            IngestionJob.pipeline_seq == seq,
+            IngestionJob.stage.in_(_PARALLEL_STAGES - {besides}),
+            IngestionJob.status == JobStatus.error,
+        )
+    ).scalars()
+    return next((j for j in rows if stage_gave_up(j)), None)
+
+
+def _keep_given_up_document_failed(session, doc: Document, seq: int, given_up: IngestionJob, filename: str) -> None:
+    """Put ``doc`` back to ``error`` for a stage that gave up, and announce it (#865).
+
+    A sibling's ``_mark_stage_done`` already keeps the failure in its own
+    commit; this is the backstop for any other writer of ``pipeline_status``.
+    The give-up reason wins over older, unrelated error text. Guarded on
+    ``pipeline_seq``: a reprocess committed since the document was read owns
+    the row, and its run must not be painted ``error``. A document that
+    already shows this failure is left alone, and nothing is published.
+    """
+    restored = session.execute(
+        update(Document)
+        .where(
+            Document.doc_id == doc.doc_id,
+            Document.pipeline_seq == seq,
+            (Document.pipeline_status != PipelineStatus.error) | Document.error.is_distinct_from(given_up.error),
+        )
+        .values(pipeline_status=PipelineStatus.error, error=given_up.error)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    session.commit()
+    if restored:
+        logger.info("Doc %s stays failed: %s gave up (%s)", doc.doc_id, given_up.stage.value, given_up.error)
+        publish_job_event(doc.doc_id, given_up.stage.value, "error", error=given_up.error, filename=filename)
+
+
 def mark_stage_done(
     doc_id: uuid.UUID,
     stage: JobStage,
@@ -837,8 +910,14 @@ def _mark_stage_done(
 
     session = get_sync_session()
     filename = ""
+    kept_failed: tuple[str, str | None] | None = None  # (stage, error) of a sibling that gave up
     try:
-        doc = session.execute(select(Document).where(Document.doc_id == doc_id)).scalar_one_or_none()
+        # A gating stage locks the document row first (DOC_BEFORE_JOB_LOCK_ORDER), so its
+        # given-up check below and its done commit see no sibling commit in between (#865).
+        doc_query = select(Document).where(Document.doc_id == doc_id)
+        if stage not in _BACKGROUND_STAGES:
+            doc_query = doc_query.with_for_update(key_share=True)
+        doc = session.execute(doc_query).scalar_one_or_none()
         if doc is None:
             logger.warning(
                 "mark_stage_done: doc %s no longer exists, skipping mark-done for %s",
@@ -922,7 +1001,20 @@ def _mark_stage_done(
         # pipeline_status = summarized; a summarize-after-finalize finish
         # would regress it from ready back to summarized. Either is wrong.
         if stage not in _BACKGROUND_STAGES:
-            doc.pipeline_status = done_status
+            # A parallel sibling that gave up keeps the document failed in this
+            # same commit: written as done here and restored only by the
+            # advance's later transaction, a crash in between left it
+            # `entities_done` with nothing in flight, which reprocess-failed and
+            # the reaper never pick up (#865). The document row is locked, and
+            # the give-up locks it too, so a give-up either committed before
+            # this check (and is seen) or waits for this commit (and wins).
+            given_up = _given_up_parallel_job(session, doc_id, current_seq, besides=stage)
+            if given_up is not None:
+                doc.pipeline_status = PipelineStatus.error
+                doc.error = given_up.error
+                kept_failed = (given_up.stage.value, given_up.error)
+            else:
+                doc.pipeline_status = done_status
         filename = _doc_filename(doc, session)
 
         session.commit()
@@ -930,6 +1022,8 @@ def _mark_stage_done(
         session.close()
 
     publish_job_event(doc_id, stage.value, "done", filename=filename, **extra_event_fields)
+    if kept_failed is not None:
+        publish_job_event(doc_id, kept_failed[0], "error", error=kept_failed[1], filename=filename)
     logger.info("Stage %s done for doc %s", stage.value, doc_id)
 
     # Advance to next stage (unless this was finalize)
@@ -1021,6 +1115,10 @@ def cancel_doc_jobs(doc_id: uuid.UUID) -> int:
     cancelled_jobs: list[IngestionJob] = []
     filename = None
     try:
+        # The document row before any job row (DOC_BEFORE_JOB_LOCK_ORDER).
+        doc = session.execute(
+            select(Document).where(Document.doc_id == doc_id).with_for_update(key_share=True)
+        ).scalar_one_or_none()
         jobs = (
             session.execute(
                 select(IngestionJob).where(
@@ -1040,7 +1138,6 @@ def cancel_doc_jobs(doc_id: uuid.UUID) -> int:
             cancelled_jobs.append(j)
             cancelled += 1
 
-        doc = session.execute(select(Document).where(Document.doc_id == doc_id)).scalar_one_or_none()
         if doc:
             filename = _doc_filename(doc, session)
             if doc.pipeline_status not in (PipelineStatus.ready, PipelineStatus.error):

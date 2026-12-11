@@ -561,14 +561,21 @@ def test_concurrent_runs_are_serialised_and_rewrite_once(alembic_cfg, sync_engin
         _wait_until(lambda: (_activity(sync_engine, first) or (None, None))[1] == "Lock", "the first run to block")
         _start(second)
 
+        waiting: list[tuple] = []
+
         def _second_waiting() -> bool:
             # Blocked in a lock (pg_advisory_lock, or the same ALTER without any lock), or polling:
-            # idle between tries, its last statement the COMMIT that ends each try.
+            # idle between tries, its last statement the COMMIT that ends each try. The snapshot that
+            # matched is the one asserted on below: a fresh sample can catch the poller mid-try,
+            # `active` rather than `idle` (#961).
             act = _activity(sync_engine, second)
-            return act is not None and (act[1] == "Lock" or (act[0] == "idle" and (act[3] or "").startswith("COMMIT")))
+            if act is not None and (act[1] == "Lock" or (act[0] == "idle" and (act[3] or "").startswith("COMMIT"))):
+                waiting.append(act)
+                return True
+            return False
 
         _wait_until(_second_waiting, "the second run to wait")
-        second_while_waiting = _activity(sync_engine, second)
+        second_while_waiting = waiting[-1]
         blocker_tx.rollback()
         outputs = [p.communicate(timeout=120)[0] for p in procs]
         assert [p.returncode for p in procs] == [0, 0], [out[-800:] for out in outputs]
@@ -578,7 +585,7 @@ def test_concurrent_runs_are_serialised_and_rewrite_once(alembic_cfg, sync_engin
             ).scalar()
             version = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
         assert rewrites == 2  # 0009 and 0011, once each
-        assert version == "0011_punctuation_fold"
+        assert version == "0012_restart_purge_clock"
         assert _index_state(sync_engine, HEAD_FOLD_INDEX)[0] is True
         # The second run polled: idle between tries (no open transaction), no lock wait, no snapshot.
         state, wait_type, _, _, xmin = second_while_waiting
@@ -989,3 +996,40 @@ def test_0011_fails_fast_when_chunks_is_held(alembic_cfg, sync_engine):
         blocker.close()
         command.upgrade(alembic_cfg, "head")
     assert _fts_expressions(sync_engine) == SEARCH_FOLD_EXPRESSIONS
+
+
+def test_0012_restarts_the_purge_clock_of_deleted_documents_only(alembic_cfg, sync_engine):
+    """#618: a row deleted before the upgrade carries an old updated_at; the first purge run after
+    the upgrade must not hard-delete it at once. Active and removed rows keep theirs (a removed row is
+    reaped by WatchedFile.removed_at, not updated_at)."""
+    import uuid
+
+    command.upgrade(alembic_cfg, "head")
+    ids = {status: uuid.uuid4() for status in ("deleted", "removed", "active")}
+    try:
+        command.downgrade(alembic_cfg, "0011_punctuation_fold")
+        with sync_engine.begin() as conn:
+            for status, doc_id in ids.items():
+                conn.execute(
+                    text(
+                        "INSERT INTO documents (doc_id, title, status, sha256, pipeline_status, pipeline_seq, "
+                        "updated_at) VALUES (:doc_id, 't', :status, :sha, 'ready', 0, "
+                        "'2020-01-01 00:00:00+00')"
+                    ),
+                    {"doc_id": doc_id, "status": status, "sha": uuid.uuid4().bytes + uuid.uuid4().bytes},
+                )
+        command.upgrade(alembic_cfg, "head")
+        with sync_engine.connect() as conn:
+            rows = dict(
+                conn.execute(
+                    text(
+                        "SELECT status, updated_at > now() - interval '1 hour' FROM documents WHERE doc_id = ANY(:ids)"
+                    ),
+                    {"ids": list(ids.values())},
+                ).all()
+            )
+        assert rows == {"deleted": True, "removed": False, "active": False}
+    finally:
+        command.upgrade(alembic_cfg, "head")
+        with sync_engine.begin() as conn:
+            conn.execute(text("DELETE FROM documents WHERE doc_id = ANY(:ids)"), {"ids": list(ids.values())})

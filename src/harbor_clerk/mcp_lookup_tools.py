@@ -43,7 +43,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB, TIMESTAMP
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from harbor_clerk.error_text import message_or_type
+from harbor_clerk.error_text import ToolInputError, message_or_type
 from harbor_clerk.mcp_discriminator import _find_differing_metadata_fields, candidate_labels
 from harbor_clerk.models import Chunk, Document
 from harbor_clerk.passage_cap import ISO_DATE_PATTERN, refuse_filter_past_cap
@@ -557,7 +557,10 @@ def _parse_iso_date(value: str) -> datetime:
     s = value.strip()
     if s.endswith("Z"):
         s = s[:-1] + "+00:00"
-    dt = datetime.fromisoformat(s)
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        raise ToolInputError(f"not an ISO 8601 date or datetime: {value!r}") from None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
     return dt
@@ -584,11 +587,12 @@ async def _query_documents_by_date(
     Each row is (Document, effective_date, date_source_label). Caller is
     responsible for shaping the response.
 
-    Raises ValueError on invalid `date_field`, unparseable `after`/`before`,
-    or invalid `metadata_filter` keys.
+    Raises ``ToolInputError`` (a ValueError, written for the caller) on an invalid `direction` or
+    `date_field`, an unparseable `after`/`before`, or invalid `metadata_filter` keys; ``documents_by_date``
+    returns its message. Any other ValueError propagates.
     """
     if direction not in ("earliest", "latest"):
-        raise ValueError(f"direction must be 'earliest' or 'latest'; got {direction!r}")
+        raise ToolInputError(f"direction must be 'earliest' or 'latest'; got {direction!r}")
 
     # strict_dates: a capped key's date tool uses only strict ISO dates (``_strict_timestamp_cast``).
     components = _date_components(strict=strict_dates)
@@ -596,7 +600,7 @@ async def _query_documents_by_date(
     # Build the effective-date expression + source-label CASE.
     if date_field is not None:
         if date_field not in _ALLOWED_DATE_FIELDS:
-            raise ValueError(f"date_field must be one of: {sorted(_ALLOWED_DATE_FIELDS)}; got {date_field!r}")
+            raise ToolInputError(f"date_field must be one of: {sorted(_ALLOWED_DATE_FIELDS)}; got {date_field!r}")
         expr = next(e for label, e in components if label == date_field)
         source_label_expr = literal(date_field)
     else:
@@ -712,7 +716,10 @@ async def documents_by_date(
             doc_ids=doc_ids,
             strict_dates=key_snippet_cap is not None,
         )
-    except ValueError as exc:
+    except ToolInputError as exc:
+        # Authored refusals of the input only: any other ValueError is not written for the caller and goes to the
+        # tool's handler, which logs it and returns a reference (CWE-209). Defence in depth: a database error
+        # arrives as SQLAlchemy's DBAPIError, not a ValueError, so this guards a ValueError raised below the query.
         return {"error": message_or_type(exc)}
 
     results: list[dict] = []

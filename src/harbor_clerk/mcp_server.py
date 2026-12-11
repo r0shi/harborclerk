@@ -15,7 +15,7 @@ from harbor_clerk.api.scope import is_human, redact_path_tokens
 from harbor_clerk.auth import API_KEY_PREFIXES, decode_token, hash_api_key
 from harbor_clerk.config import get_settings, refresh_cli_access_setting
 from harbor_clerk.db import async_session_factory
-from harbor_clerk.error_text import public_error
+from harbor_clerk.error_text import ToolInputError, public_error
 from harbor_clerk.log_setup import log_safe
 from harbor_clerk.mcp_discriminator import _compute_discriminator_hint
 from harbor_clerk.mcp_lookup_tools import (
@@ -393,6 +393,29 @@ def _text_contains_scope(text_contains: str | None, principal: Principal) -> dic
     return {"text_contains_scope": note}
 
 
+# How much of a value that is not an id a refusal quotes back.
+_ID_ECHO_MAX_CHARS = 60
+
+
+def _parse_uuid(value: object, field: str) -> uuid.UUID:
+    """A caller-supplied id (``doc_id``, ``chunk_id``...) as a UUID, or a ``ToolInputError`` naming the argument.
+
+    A model passing a title or a truncated chunk id is told so and can retry with a real id; a bare ``uuid.UUID``
+    raised a ValueError, which tools now report only as a reference (CWE-209). The value is quoted, cut to
+    ``_ID_ECHO_MAX_CHARS``."""
+    if isinstance(value, uuid.UUID):
+        return value
+    if isinstance(value, str):
+        try:
+            return uuid.UUID(value)
+        except ValueError:
+            pass
+    shown = str(value)
+    if len(shown) > _ID_ECHO_MAX_CHARS:
+        shown = shown[:_ID_ECHO_MAX_CHARS] + "…"
+    raise ToolInputError(f"{field} is not a valid id: {shown!r}")
+
+
 def _error_text(text: str | None) -> str | None:
     """Pipeline error text, with every path-like token replaced by ``[path]`` for an agent.
 
@@ -492,15 +515,50 @@ class ScopedFastMCP(FastMCP):
         allowed = principal.key_scope.effective_tools
         return [t for t in all_tools if t.name in allowed]
 
+    async def _run_tool(self, name, arguments):
+        """``FastMCP.call_tool``, with an unexpected exception's text kept out of the result (CWE-209).
+
+        FastMCP wraps whatever a tool raises as ``ToolError(f"Error executing tool {name}: {e}")``, and the
+        server returns that text to the caller, an external agent: a database error carries its statement, an
+        OSError its path. Authored failures keep their text: a ``PermissionError`` with no errno ("Not
+        authenticated", "Admin access required"; an OS one, EACCES, quotes a path), a ``ToolInputError``
+        refusing the caller's input, a ``ToolError`` a tool raised itself, and FastMCP's validation of the
+        caller's own arguments against the tool's argument model. Anything else, a pydantic ValidationError a tool
+        body raised included (its text quotes the values it refused), is a stable code and a reference to the log
+        line with the detail, as the chat tools' results are (``llm/tools.py::execute_tool``)."""
+        from mcp.server.fastmcp.exceptions import ToolError
+        from pydantic import ValidationError
+
+        try:
+            return await super().call_tool(name, arguments)
+        except ToolError as exc:
+            cause = exc.__cause__
+            authored_permission = isinstance(cause, PermissionError) and cause.errno is None
+            tool = self._tool_manager.get_tool(name)
+            arguments_refused = (
+                isinstance(cause, ValidationError)
+                and tool is not None
+                and cause.title == tool.fn_metadata.arg_model.__name__
+            )
+            if (
+                cause is None
+                or authored_permission
+                or arguments_refused
+                or isinstance(cause, (ToolInputError, ToolError))
+            ):
+                raise
+            ref = public_error(cause, what=f"MCP tool {log_safe(name)}", log=logger, traceback=True)
+            raise ToolError(f"Error executing tool {name}: {ref}") from cause
+
     async def call_tool(self, name, arguments):
         try:
             principal = _get_principal()
         except PermissionError:
-            return await super().call_tool(name, arguments)
+            return await self._run_tool(name, arguments)
 
         # Only instrument API key calls
         if principal.type != "api_key":
-            return await super().call_tool(name, arguments)
+            return await self._run_tool(name, arguments)
 
         import time
 
@@ -574,7 +632,7 @@ class ScopedFastMCP(FastMCP):
         # --- Execute tool ---
         t0 = time.monotonic()
         try:
-            result = await super().call_tool(name, arguments)
+            result = await self._run_tool(name, arguments)
         except Exception as exc:
             duration_ms = int((time.monotonic() - t0) * 1000)
             try:
@@ -1057,7 +1115,7 @@ async def kb_search(
     if doc_id is not None and doc_ids is not None:
         return json.dumps({"error": "Cannot specify both doc_id and doc_ids"})
 
-    did = uuid.UUID(doc_id) if doc_id else None
+    did = _parse_uuid(doc_id, "doc_id") if doc_id else None
 
     # Parse doc_ids
     parsed_doc_ids = None
@@ -1065,9 +1123,10 @@ async def kb_search(
         if len(doc_ids) > 50:
             return json.dumps({"error": "doc_ids limited to 50 entries"})
         try:
-            parsed_doc_ids = [uuid.UUID(d) for d in doc_ids]
-        except ValueError:
-            return json.dumps({"error": "Invalid UUID in doc_ids"})
+            parsed_doc_ids = [_parse_uuid(d, "doc_ids") for d in doc_ids]
+        except ToolInputError as exc:
+            # Returned, not raised: the tool's contract for a bad id (as kb_find_related's), which the CLI reads.
+            return json.dumps({"error": str(exc)})
 
     # Parse dates
     parsed_after = None
@@ -1357,7 +1416,7 @@ async def kb_find_all(
     if doc_id is not None and doc_ids is not None:
         return json.dumps({"error": "Cannot specify both doc_id and doc_ids"})
 
-    did = uuid.UUID(doc_id) if doc_id else None
+    did = _parse_uuid(doc_id, "doc_id") if doc_id else None
 
     # Parse doc_ids
     parsed_doc_ids = None
@@ -1365,9 +1424,10 @@ async def kb_find_all(
         if len(doc_ids) > 50:
             return json.dumps({"error": "doc_ids limited to 50 entries"})
         try:
-            parsed_doc_ids = [uuid.UUID(d) for d in doc_ids]
-        except ValueError:
-            return json.dumps({"error": "Invalid UUID in doc_ids"})
+            parsed_doc_ids = [_parse_uuid(d, "doc_ids") for d in doc_ids]
+        except ToolInputError as exc:
+            # Returned, not raised: the tool's contract for a bad id (as kb_find_related's), which the CLI reads.
+            return json.dumps({"error": str(exc)})
 
     # Parse dates
     parsed_after = None
@@ -1574,9 +1634,9 @@ async def kb_batch_search(
         return json.dumps({"error": "Cannot specify both doc_id and doc_ids"})
 
     try:
-        did = uuid.UUID(doc_id) if doc_id else None
-    except ValueError:
-        return json.dumps({"error": f"Invalid UUID for doc_id: {doc_id}"})
+        did = _parse_uuid(doc_id, "doc_id") if doc_id else None
+    except ToolInputError as exc:
+        return json.dumps({"error": str(exc)})
 
     # Parse doc_ids
     parsed_doc_ids = None
@@ -1584,9 +1644,10 @@ async def kb_batch_search(
         if len(doc_ids) > 50:
             return json.dumps({"error": "doc_ids limited to 50 entries"})
         try:
-            parsed_doc_ids = [uuid.UUID(d) for d in doc_ids]
-        except ValueError:
-            return json.dumps({"error": "Invalid UUID in doc_ids"})
+            parsed_doc_ids = [_parse_uuid(d, "doc_ids") for d in doc_ids]
+        except ToolInputError as exc:
+            # Returned, not raised: the tool's contract for a bad id (as kb_find_related's), which the CLI reads.
+            return json.dumps({"error": str(exc)})
 
     # Parse dates
     parsed_after = None
@@ -1718,7 +1779,9 @@ async def kb_read_passages(
     rather than a real match — search with different queries or decline.
     """
     principal = _get_principal()
-    uuids = [uuid.UUID(cid) for cid in chunk_ids]
+    if not isinstance(chunk_ids, list | tuple):
+        raise ToolInputError("chunk_ids must be a list of chunk ids")
+    uuids = [_parse_uuid(cid, "chunk_ids") for cid in chunk_ids]
 
     async with async_session_factory() as session:
         # A chunk of a deleted (non-active) document is omitted, exactly like an
@@ -1818,7 +1881,7 @@ async def kb_expand_context(chunk_id: str, n: int = 2) -> str:
     """
     principal = _get_principal()
     n = max(1, min(n, 10))
-    target_id = uuid.UUID(chunk_id)
+    target_id = _parse_uuid(chunk_id, "chunk_id")
 
     async with async_session_factory() as session:
         # A chunk of a deleted (non-active) document is "not found", like an unknown
@@ -1919,7 +1982,7 @@ async def kb_get_document(doc_id: str) -> str:
     include chunk text (use kb_read_document or kb_read_passages for that).
     """
     principal = _get_principal()
-    did = uuid.UUID(doc_id)
+    did = _parse_uuid(doc_id, "doc_id")
 
     async with async_session_factory() as session:
         visible_ids = await _visible_doc_ids(session, principal)
@@ -2191,7 +2254,7 @@ async def kb_ingest_status(doc_id: str) -> str:
     only when the user is asking about ingestion state, not content.
     """
     principal = _get_principal()
-    did = uuid.UUID(doc_id)
+    did = _parse_uuid(doc_id, "doc_id")
 
     async with async_session_factory() as session:
         visible_ids = await _visible_doc_ids(session, principal)
@@ -2245,7 +2308,7 @@ async def kb_reprocess(doc_id: str) -> str:
     Rarely useful during normal query flow. Requires admin permissions.
     """
     _require_admin()
-    did = uuid.UUID(doc_id)
+    did = _parse_uuid(doc_id, "doc_id")
 
     async with async_session_factory() as session:
         result = await session.execute(select(Document).where(Document.doc_id == did, Document.status == "active"))
@@ -2285,7 +2348,7 @@ async def kb_document_outline(doc_id: str) -> str:
     section without dumping the full document.
     """
     principal = _get_principal()
-    did = uuid.UUID(doc_id)
+    did = _parse_uuid(doc_id, "doc_id")
 
     async with async_session_factory() as session:
         visible_ids = await _visible_doc_ids(session, principal)
@@ -2535,7 +2598,7 @@ async def kb_entity_search(
             base_filter.append(Entity.entity_type == entity_type)
 
         if doc_id:
-            did = uuid.UUID(doc_id)
+            did = _parse_uuid(doc_id, "doc_id")
             if visible_ids is not None and did not in visible_ids:
                 return json.dumps({"error": "Document not found"})
             # Scope to the document
@@ -2652,7 +2715,7 @@ async def kb_entity_overview(doc_id: str | None = None) -> str:
 
         # Build doc filter
         if doc_id:
-            did = uuid.UUID(doc_id)
+            did = _parse_uuid(doc_id, "doc_id")
             if visible_ids is not None and did not in visible_ids:
                 return json.dumps({"error": "Document not found"})
             doc = (
@@ -2762,7 +2825,7 @@ async def kb_entity_cooccurrence(
 
         # Doc filter: active docs
         if doc_id:
-            did = uuid.UUID(doc_id)
+            did = _parse_uuid(doc_id, "doc_id")
             if visible_ids is not None and did not in visible_ids:
                 return json.dumps({"error": "Document not found"})
             doc = (

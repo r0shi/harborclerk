@@ -35,11 +35,23 @@ from harbor_clerk.file_types import ALLOWED_EXTENSIONS, is_excalidraw
 from harbor_clerk.log_setup import log_safe
 from harbor_clerk.models import Document, Upload, UploadSession
 from harbor_clerk.models.enums import PipelineStatus
-from harbor_clerk.storage import get_storage
+from harbor_clerk.storage import get_storage, safe_object_name
 from harbor_clerk.watched_source import watched_state_async
 from harbor_clerk.worker.pipeline import queue_extract_for_current_pipeline, reset_and_queue_extract_for_doc
 
 logger = logging.getLogger(__name__)
+
+
+def _document_filename(client_name: str | None) -> str:
+    """The name a new document takes from an upload: the last component of the client's filename.
+
+    A client may send directory parts (``a/b/report.pdf``, ``../x.pdf``); the
+    document is named by the file alone, ``report.pdf``. Display only, not
+    sanitised for storage: the key's last segment is `safe_object_name`'s.
+    """
+    return os.path.basename(client_name or "") or "file"
+
+
 router = APIRouter(tags=["uploads"])
 
 
@@ -143,7 +155,7 @@ async def upload_files(
             continue
 
         # Store at temp key — sanitize filename to prevent path traversal
-        safe_name = os.path.basename(file.filename or "file") or "file"
+        safe_name = safe_object_name(file.filename)
         temp_key = f"tmp/uploads/{uuid.uuid4()}/{safe_name}"
         content = b"".join(chunks)
         storage = get_storage()
@@ -213,9 +225,9 @@ async def _confirm_single(
         )
 
     if action == "new_document":
-        filename = upload.original_filename
+        filename = _document_filename(upload.original_filename)
         title = filename.rsplit(".", 1)[0] if "." in filename else filename
-        safe_name = os.path.basename(filename) or "file"
+        safe_name = safe_object_name(filename)
         # Allocate canonical storage key
         new_doc_id = uuid.uuid4()
         canonical_key = f"originals/docs/{new_doc_id}/{safe_name}"
@@ -273,7 +285,7 @@ async def _confirm_single(
                 detail="This document is read in place from a watched folder; edit the file instead.",
             )
 
-        safe_name = os.path.basename(upload.original_filename) or "file"
+        safe_name = safe_object_name(upload.original_filename)
         canonical_key = f"originals/docs/{doc_id}/{safe_name}"
         storage = get_storage()
         loop = asyncio.get_running_loop()
@@ -565,8 +577,11 @@ async def upload_file_to_session(
 
     if us.auto_confirm:
         # Auto-confirm: create Document directly with all content fields
-        safe_name = os.path.basename(fname) or "file"
-        title = safe_name.rsplit(".", 1)[0] if "." in safe_name else safe_name
+        # The client's filename names the document, as in review-mode confirm; the
+        # safe name is only the storage key's last segment (#853).
+        filename = _document_filename(fname)
+        title = filename.rsplit(".", 1)[0] if "." in filename else filename
+        safe_name = safe_object_name(fname)
         new_doc_id = uuid.uuid4()
         canonical_key = f"originals/docs/{new_doc_id}/{safe_name}"
 
@@ -580,7 +595,7 @@ async def upload_file_to_session(
         doc = Document(
             doc_id=new_doc_id,
             title=title,
-            canonical_filename=safe_name,
+            canonical_filename=filename,
             sha256=sha256_bytes,
             pipeline_status=PipelineStatus.queued,
             mime_type=mime,
@@ -630,7 +645,7 @@ async def upload_file_to_session(
         )
     else:
         # Review mode: store to temp location
-        safe_name = os.path.basename(fname) or "file"
+        safe_name = safe_object_name(fname)
         temp_key = f"tmp/uploads/{uuid.uuid4()}/{safe_name}"
         content = b"".join(chunks)
         storage = get_storage()

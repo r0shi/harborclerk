@@ -523,6 +523,66 @@ async def test_extract_stage_backfills_email_columns_on_legacy_eml(db_session, t
     # created_at slides to the email's send date — matches IMAP-path + new
     # watcher-path semantics so all email rows sort uniformly.
     assert refreshed.created_at == refreshed.email_date_sent
+    assert refreshed.updated_at == refreshed.email_date_sent, "an active row's updated_at is pinned too"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hidden", ["deleted", "removed"])
+async def test_legacy_eml_backfill_leaves_updated_at_of_a_row_deleted_during_extract(
+    db_session, tmp_path: Path, hidden
+):
+    """#618: a DELETE (or a watcher hide) while the legacy backfill extracts must keep its updated_at
+    (for a deleted row the purge's delete time), not have it slid back to the send date, which would purge
+    a deleted row at once. The guard is "not active", so a hidden row keeps its own as well."""
+    from datetime import UTC, datetime, timedelta
+    from unittest.mock import patch
+
+    from harbor_clerk.worker.stages import extract
+    from harbor_clerk.worker.stages.extract import run_extract
+
+    eml_bytes = (
+        f"From: alice@example.com\r\nSubject: Old mail\r\nMessage-ID: <legacy-{hidden}@example.com>\r\n"
+        "Date: Tue, 01 Jan 2019 12:00:00 +0000\r\n\r\nBody.\r\n"
+    ).encode()
+    source = tmp_path / "old.eml"
+    source.write_bytes(eml_bytes)
+    doc = Document(
+        title="old",
+        canonical_filename="old.eml",
+        status="active",
+        sha256=hashlib.sha256(eml_bytes).digest(),
+        pipeline_status=PipelineStatus.queued,
+        mime_type="message/rfc822",
+        source_path=str(source),
+    )
+    db_session.add(doc)
+    await db_session.flush()
+    await watch_document(db_session, doc, source)
+    db_session.add(IngestionJob(doc_id=doc.doc_id, stage=JobStage.extract, status=JobStatus.queued))
+    await db_session.commit()
+    doc_id = doc.doc_id
+
+    def _deleted_meanwhile(_data, _mime):
+        other = get_sync_session()
+        try:
+            other.execute(select(Document).where(Document.doc_id == doc_id)).scalar_one().status = hidden
+            other.commit()
+        finally:
+            other.close()
+        return [(1, "Body.")]
+
+    before = datetime.now(UTC) - timedelta(seconds=5)
+    with patch.object(extract, "_extract_via_tika", side_effect=_deleted_meanwhile):
+        run_extract(doc_id)
+
+    sync_session = get_sync_session()
+    try:
+        refreshed = sync_session.execute(select(Document).where(Document.doc_id == doc_id)).scalar_one()
+    finally:
+        sync_session.close()
+    assert refreshed.email_date_sent == datetime(2019, 1, 1, 12, tzinfo=UTC), "premise: the backfill ran"
+    assert refreshed.status == hidden
+    assert refreshed.updated_at > before, "updated_at slid back to the send date"
 
 
 @pytest.mark.asyncio

@@ -34,6 +34,8 @@ import re
 from datetime import datetime
 from typing import Protocol
 
+from harbor_clerk.error_text import ToolInputError
+
 
 class _CapScope(Protocol):
     max_snippet_chars: int | None
@@ -134,7 +136,7 @@ def is_structured_date(path: str | None, value: object) -> bool:
     return True
 
 
-class SnippetCapRefusal(ValueError):
+class SnippetCapRefusal(ToolInputError):
     """A filter a capped key may not send: it would test text the key cannot read (#831)."""
 
 
