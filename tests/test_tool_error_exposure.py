@@ -451,3 +451,33 @@ async def test_rest_search_answers_422_only_for_an_authored_input_error(monkeypa
     else:
         with pytest.raises(_DataErrorLike):
             await search_route.search(request, principal=principal, session=object())
+
+
+@pytest.mark.parametrize(
+    ("exc", "status"),
+    [
+        pytest.param("authored", 422, id="authored"),
+        pytest.param(_DataErrorLike(f"invalid input for query argument $1: {SECRET!r}"), None, id="data-error-like"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_rest_find_all_answers_422_only_for_an_authored_input_error(monkeypatch, exc, status):
+    from fastapi import HTTPException
+
+    from harbor_clerk.api.routes import search as search_route
+    from harbor_clerk.api.schemas.search import FindAllRequest
+    from harbor_clerk.error_text import ToolInputError
+
+    async def fake_find_all(*_a, **_k):
+        raise ToolInputError("sort_by must be one of ['relevance'], got 'x'") if exc == "authored" else exc
+
+    monkeypatch.setattr(search_route, "find_all", fake_find_all)
+    request = FindAllRequest(query="vendor contract")
+    principal = Principal(type="user", id=uuid.uuid4(), role="admin")
+    if status == 422:
+        with pytest.raises(HTTPException) as raised:
+            await search_route.search_find_all(request, principal=principal, session=object())
+        assert raised.value.status_code == 422 and "sort_by must be one of" in raised.value.detail
+    else:
+        with pytest.raises(_DataErrorLike):
+            await search_route.search_find_all(request, principal=principal, session=object())
