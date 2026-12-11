@@ -246,16 +246,17 @@ def _transport_failure(exc: httpx.TransportError) -> str:
     return "reset the connection"
 
 
-def _connection_lost_note(exc: httpx.TransportError) -> str:
-    """The app's note after an answer the model server stopped sending part-way (#758): a swap or a crash while it
-    was writing. What the user watched arrive is kept and this follows it, in the stored message as on the stream.
-    Not the refused connection's advice to activate a model: the server was running. The lead's first words are the
-    harness's (``APP_FALLBACK_LEADS``), so a cut answer is not judged as a whole one."""
+def _connection_lost_note(exc: httpx.TransportError, *, partial: bool) -> str:
+    """The app's note for a response the model server stopped sending part-way (#758): a swap or a crash after it
+    had begun to answer. ``partial``: answer text came first, is kept, and this follows it; otherwise (the model was
+    reasoning, or writing a tool call) the note stands alone and says no answer arrived. Not the refused
+    connection's advice to activate a model: the server was running. The lead's first words are the harness's
+    (``APP_FALLBACK_LEADS``), so a cut answer is not judged as a whole one."""
     advice = server_unready_message("Try again in a moment.", exc=exc)
-    return (
-        f"\n\n_The model server failed while the answer was being written ({_transport_failure(exc)}): the "
-        f"connection to it was lost mid-answer, so the answer above is incomplete. {advice}_"
-    )
+    lead = f"The model server failed while the answer was being written ({_transport_failure(exc)}): the connection"
+    if partial:
+        return f"\n\n_{lead} to it was lost mid-answer, so the answer above is incomplete. {advice}_"
+    return f"_{lead} to it was lost mid-answer, before any of the answer arrived. {advice}_"
 
 
 def _nothing_produced_fallback(stop_reason: str | None, server_failure: str | None = None) -> str:
@@ -884,6 +885,7 @@ async def chat_stream(
         time_exhausted = False
         streamed_prefix = ""  # text the user watched arrive before a cut dropped the tool call beside it
         lost_mid_answer: httpx.TransportError | None = None  # the server stopped sending an answer part-way (#758)
+        text_shown = False  # a non-blank token reached the client in this turn (the note then starts a paragraph)
 
         # Accumulated citations parsed from each tool result. Deduped+attached
         # to the assistant ChatMessage row (``rag_context`` column) and emitted
@@ -932,6 +934,7 @@ async def chat_stream(
 
             tool_calls_accumulated: list[dict] = []
             text_buffer = ""
+            response_started = False  # a line of the response was read: the server had begun to answer (#758)
 
             # Every call of the loop carries the tool definitions: the budget stop above is what ends the search, and
             # the first call of a conversation must carry them whatever its history (the trim leaves room for them,
@@ -1140,6 +1143,7 @@ async def chat_stream(
                                 yield ": keepalive\n\n"
                                 last_sent = _now()
                                 continue
+                            response_started = True
                             if not line.startswith("data: "):
                                 continue
                             data = line[6:]
@@ -1184,6 +1188,7 @@ async def chat_stream(
                             if "content" in delta and delta["content"]:
                                 token_text = delta["content"]
                                 text_buffer += token_text
+                                text_shown = text_shown or bool(token_text.strip())
                                 yield f"data: {json.dumps({'type': 'token', 'content': token_text})}\n\n"
                                 last_sent = _now()
                             elif _now() - last_sent >= _KEEPALIVE_INTERVAL:
@@ -1239,23 +1244,27 @@ async def chat_stream(
                     await client_obj.aclose()
 
             except httpx.TransportError as exc:
-                if text_buffer.strip():
-                    # Lost mid-answer (#758): the server was swapped or crashed while writing, after the user had
-                    # watched text arrive. That text is kept, as the forced answer keeps its prefix, and a note
-                    # follows it saying the connection was lost; the stored message and the stream agree. No error
-                    # event: the client would replace the text it shows with it. A tool call being written beside
-                    # the text is dropped, since there is no server left to search with or to force an answer from.
+                if response_started:
+                    # Lost mid-answer (#758): the server had begun to answer (a line was read: text, reasoning, a
+                    # tool call) and was swapped or crashed. It was running, so not the advice to activate a
+                    # model. Answer text the user watched arrive is kept, as the forced answer keeps its prefix,
+                    # and a note follows it saying the connection was lost; with no answer text the note stands
+                    # alone. A preamble beside a tool call being written is not an answer and is not stored, like
+                    # every round's preamble: the tool call is dropped, since there is no server left to search
+                    # with or to force an answer from. No error event: the client would replace what it shows.
+                    writing_tool_call = bool(tool_calls_accumulated and tool_calls_accumulated[0]["function"]["name"])
                     logger.warning(
-                        "Model server lost mid-answer: %s after %d chars (conversation=%s)",
+                        "Model server lost mid-answer: %s after %d chars%s (conversation=%s)",
                         type(exc).__name__,
                         len(text_buffer),
+                        " beside a tool call" if writing_tool_call else "",
                         log_conversation,
                     )
-                    assistant_content = text_buffer
+                    assistant_content = text_buffer if text_buffer.strip() and not writing_tool_call else ""
                     lost_mid_answer = exc
                     break
-                # Connect, timeout, or a reset before any text when the server is swapped or crashes: to the
-                # caller these are one event, the server is gone. Anything narrower let a ReadError out of
+                # Connect, a timeout, or a reset before the response began: to the caller these are one event,
+                # the server is gone. Anything narrower let a ReadError out of
                 # the generator, so the stream dropped with no error event and no stored message (#690).
                 error_summary = server_unready_message(
                     "LLM server is not running. Select and activate a model in Settings.", exc=exc
@@ -1372,7 +1381,7 @@ async def chat_stream(
             stop_reason = "time_budget"
         elif budget_exhausted:
             stop_reason = "context_budget"
-        elif not assistant_content and _round == _MAX_TOOL_ROUNDS - 1:
+        elif not assistant_content and _round == _MAX_TOOL_ROUNDS - 1 and lost_mid_answer is None:
             stop_reason = "tool_rounds"
         server_failure: str | None = None  # how the forced call itself failed, when it did
         thought_cut_short = False  # the forced answer is a thought cut short, under the app's lead
@@ -1641,7 +1650,7 @@ async def chat_stream(
         # No answer where one was due: the app says so in its own words, after any text the user watched arrive.
         # The sentence is not the model's, so the note that the model "answered from what it had found" is not
         # appended to it, nor to a thought cut short, whose lead already says the time ran out.
-        if produced_nothing:
+        if produced_nothing and lost_mid_answer is None:
             fallback = _nothing_produced_fallback(stop_reason, server_failure)
             if assistant_content.strip():
                 fallback = "\n\n" + fallback
@@ -1652,9 +1661,12 @@ async def chat_stream(
         if lost_mid_answer is not None:
             # The answer says it was cut, in the text the user keeps (#758). It replaces the stopped-early note: an
             # answer the server cut was not one answered "from what I had found".
-            note = _connection_lost_note(lost_mid_answer)
+            partial = bool(assistant_content.strip())
+            note = _connection_lost_note(lost_mid_answer, partial=partial)
             assistant_content += note
-            yield f"data: {json.dumps({'type': 'token', 'content': note})}\n\n"
+            # On the stream the note starts a paragraph after any text shown (a preamble the stored message drops).
+            shown = note if partial or not text_shown else "\n\n" + note
+            yield f"data: {json.dumps({'type': 'token', 'content': shown})}\n\n"
         elif time_exhausted and not produced_nothing and not thought_cut_short:
             # The answer says it stopped early, in the text the user keeps (#719).
             note = _stopped_early_note(_now() - started_at)

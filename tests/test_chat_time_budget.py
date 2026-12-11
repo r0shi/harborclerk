@@ -694,15 +694,16 @@ async def test_a_cut_during_a_keepalive_cancels_the_fetch_before_the_response_is
     ],
 )
 @pytest.mark.asyncio
-async def test_a_reset_mid_answer_keeps_the_streamed_text_and_says_the_connection_was_lost(
+async def test_a_reset_mid_answer_in_a_one_round_turn_stores_what_the_stream_showed(
     db_session, admin_user, chat_session_factory, monkeypatch, exc
 ):
     """A swap or a crash while llama-server is writing resets the connection: httpx raises ``ReadError`` (or
     ``RemoteProtocolError``) from the line iterator, not ``ConnectError``. The generator must not let the exception
     out and drop the stream (#690), and the text the user watched arrive is the start of the answer, not something to
     replace with "the server is not running, activate a model" (#758): it is kept, a note says the connection was lost
-    mid-answer, and the stream shows exactly what is stored, with no error event (the client would replace the text
-    with it)."""
+    mid-answer, and, in a turn of one round, the stored message is exactly what the stream showed, with no error
+    event (the client would replace the text with it). In a turn that searched first, a round's preamble beside its
+    tool call is shown and not stored, as in any answered turn."""
     from sqlalchemy import select
 
     from harbor_clerk.models.chat_message import ChatMessage
@@ -754,22 +755,31 @@ async def test_a_reset_mid_answer_reads_as_a_failed_server_to_the_harness(
     assert classify_answer(text) == ("empty", "completed with the app's fallback (the model server failed)")
 
 
-@pytest.mark.asyncio
-async def test_a_reset_before_any_text_keeps_the_lost_server_error(
-    db_session, admin_user, chat_session_factory, monkeypatch
-):
-    """Nothing was watched arriving (blank content, as a reasoning parser streams once it strips a think tag, is not
-    text): the turn ends as a refused connection does, with today's error, stored and on the stream."""
+async def _assistant_messages(db_session, conv_id) -> list:
     from sqlalchemy import select
 
     from harbor_clerk.models.chat_message import ChatMessage
 
+    rows = await db_session.execute(
+        select(ChatMessage)
+        .where(ChatMessage.conversation_id == conv_id, ChatMessage.role == "assistant")
+        .order_by(ChatMessage.created_at, ChatMessage.seq)
+    )
+    return list(rows.scalars().all())
+
+
+@pytest.mark.asyncio
+async def test_a_reset_before_the_response_began_keeps_the_lost_server_error(
+    db_session, admin_user, chat_session_factory, monkeypatch
+):
+    """No line of the response was read (the server accepted the request and reset before answering): the turn ends
+    as a refused connection does, with today's error, stored and on the stream."""
     conv = await _conversation(db_session, admin_user)
 
-    def reset(n, i):
+    def reset_before_any_line(n):
         raise httpx.ReadError("Connection reset by peer")
 
-    client, _ = _mock_client([[_chunk(content="\n\n"), "data: [DONE]"]], on_line=reset)
+    client, _ = _mock_client([[_chunk(content="never read"), "data: [DONE]"]], on_send=reset_before_any_line)
     events: list = []
     _, done, _ = await _drive(
         conv.conversation_id, admin_user, client, _Clock(), monkeypatch, budget=0.0, events_out=events
@@ -777,18 +787,66 @@ async def test_a_reset_before_any_text_keeps_the_lost_server_error(
     assert done["type"] == "done"
     errors = [e for e in events if e.get("type") == "error"]
     assert errors and errors[-1]["message"].startswith("LLM server is not running")
-    stored = (
-        (
-            await db_session.execute(
-                select(ChatMessage).where(
-                    ChatMessage.conversation_id == conv.conversation_id, ChatMessage.role == "assistant"
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
+    stored = await _assistant_messages(db_session, conv.conversation_id)
     assert len(stored) == 1 and stored[0].content.startswith("Error: LLM server is not running")
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        pytest.param([_chunk(content="\n\n")], id="blank-content"),
+        pytest.param([_chunk(reasoning_content="The user asks about the Q3 contract")], id="reasoning-only"),
+        pytest.param([_tool_call_chunk()], id="tool-call-in-progress"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_reset_after_the_response_began_says_so_without_answer_text(
+    db_session, admin_user, chat_session_factory, monkeypatch, lines
+):
+    """The server had begun to answer (it was running) but no answer text came: the note stands alone, says the
+    connection was lost before any of the answer arrived, and invents no answer. Not "select and activate a model",
+    and no error event; the stored message is what the stream showed."""
+    conv = await _conversation(db_session, admin_user)
+
+    def reset(n, i):
+        raise httpx.ReadError("Connection reset by peer")
+
+    client, _ = _mock_client([[*lines, "data: [DONE]"]], on_line=reset)
+    events: list = []
+    text, done, tool_calls = await _drive(
+        conv.conversation_id, admin_user, client, _Clock(), monkeypatch, budget=0.0, events_out=events
+    )
+    assert not tool_calls, "a tool call cut while being written was run"
+    assert not [e for e in events if e.get("type") == "error"]
+    note = text.strip()
+    assert note.startswith("_The model server failed while the answer was being written (reset the connection)")
+    assert "before any of the answer arrived" in note and "activate a model" not in note
+    stored = await _assistant_messages(db_session, conv.conversation_id)
+    assert len(stored) == 1 and stored[0].content == note
+    assert done["message_id"] == str(stored[0].message_id) and "stop_reason" not in done
+
+
+@pytest.mark.asyncio
+async def test_a_reset_beside_a_tool_call_stores_the_note_not_the_preamble(
+    db_session, admin_user, chat_session_factory, monkeypatch
+):
+    """A preamble ("Let me search.") streamed beside a tool call being written is not an answer: the stored message is
+    the note alone. The stream showed the preamble, so the note follows it there as a new paragraph."""
+    conv = await _conversation(db_session, admin_user)
+
+    def reset_after_the_tool_call(n, i):
+        if i == 1:
+            raise httpx.ReadError("Connection reset by peer")
+
+    client, _ = _mock_client(
+        [[_chunk(content="Let me search."), _tool_call_chunk(), "data: [DONE]"]], on_line=reset_after_the_tool_call
+    )
+    text, _, tool_calls = await _drive(conv.conversation_id, admin_user, client, _Clock(), monkeypatch, budget=0.0)
+    assert not tool_calls
+    stored = await _assistant_messages(db_session, conv.conversation_id)
+    assert len(stored) == 1 and "Let me search." not in stored[0].content
+    assert stored[0].content.startswith("_The model server failed") and "before any of the answer" in stored[0].content
+    assert text == "Let me search.\n\n" + stored[0].content
 
 
 @pytest.mark.asyncio

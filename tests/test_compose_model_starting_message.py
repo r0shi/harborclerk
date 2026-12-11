@@ -307,8 +307,8 @@ MID_REPORT = (
 )
 
 
-def _cut_after_one_token(exc: Exception) -> AsyncMock:
-    """A synthesis stream that sends one token and then fails with ``exc``: the server lost while writing."""
+def _cut_after_one_token(exc: Exception, delta: str = '{"content": "The report begins"}') -> AsyncMock:
+    """A synthesis stream that sends one delta and then fails with ``exc``: the server lost while writing."""
     from unittest.mock import MagicMock
 
     def make(*_a, **_k):
@@ -317,7 +317,7 @@ def _cut_after_one_token(exc: Exception) -> AsyncMock:
         resp.raise_for_status = MagicMock()
 
         async def aiter_lines():
-            yield 'data: {"choices": [{"delta": {"content": "The report begins"}}]}'
+            yield 'data: {"choices": [{"delta": ' + delta + "}]}"
             raise exc
 
         resp.aiter_lines = aiter_lines
@@ -394,3 +394,51 @@ async def test_ask_lost_mid_answer_keeps_the_text_with_the_deployments_advice(
         assert text.endswith(f"{MODEL_STOPPED_MESSAGE}_")
     else:
         assert text.endswith("Try again in a moment._") and NOT_RUNNING not in text
+
+
+@pytest.mark.asyncio
+async def test_research_lost_while_a_reasoning_model_thinks_says_so_not_activate_a_model(
+    db_session,
+    admin_user,
+    unscoped_research_state,  # noqa: F811
+    mock_research_session_factory,  # noqa: F811
+):
+    """gpt-oss streams its report through the reasoning channel, which the reader buffers and does not yield: the
+    report is empty when the server is lost, but the server had begun to answer, so it was running (#758)."""
+    from harbor_clerk.models.research_state import ResearchState
+
+    conv, _ = unscoped_research_state
+    send = _cut_after_one_token(httpx.ReadError("reset"), delta='{"reasoning_content": "Thinking about leases"}')
+    errors = await _research(conv, admin_user, send)
+    assert errors and errors[-1]["message"] == MID_REPORT, errors
+    async with research_module.async_session_factory() as session:
+        state = await session.get(ResearchState, conv.conversation_id)
+    assert state.status == "interrupted" and state.error == f"Synthesis failed: {MID_REPORT}"
+
+
+@pytest.mark.asyncio
+async def test_research_reset_before_the_response_began_keeps_its_advice(
+    db_session,
+    admin_user,
+    unscoped_research_state,  # noqa: F811
+    mock_research_session_factory,  # noqa: F811
+):
+    """No line read: the server never began to answer, and the advice stays as it was."""
+    from unittest.mock import MagicMock
+
+    def make(*_a, **_k):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status = MagicMock()
+
+        async def aiter_lines():
+            raise httpx.ReadError("reset")
+            yield  # an async generator
+
+        resp.aiter_lines = aiter_lines
+        resp.aclose = AsyncMock()
+        return resp
+
+    conv, _ = unscoped_research_state
+    errors = await _research(conv, admin_user, AsyncMock(side_effect=make))
+    assert errors and errors[-1]["message"] == NOT_RUNNING, errors
