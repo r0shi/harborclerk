@@ -192,7 +192,9 @@ def test_shell_script_is_scoped_to_its_own_project():
     # Fails rather than carrying on: errexit, a checked `up`, a port check before it, bounded curls.
     assert "set -euo pipefail" in text
     assert re.search(r'^if ! "\$\{DC\[@\]\}" up -d ', text, re.M)
-    assert text.index("port_free ||") < text.index("up -d")
+    # Once before the slow parts, and again after the build, right before `up`.
+    assert text.index("port_free ||") < text.index("uv sync")
+    assert text.index("for svc in") < text.rindex("port_free ||") < text.index("up -d")
     curls = [ln for ln in code if re.search(r"\bcurl\b", ln)]
     assert curls and all("--max-time" in ln for ln in curls), curls
     # The checkout's .venv is never synced: uv runs in a private environment.
