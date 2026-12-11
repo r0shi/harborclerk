@@ -75,6 +75,15 @@ macOS native:
 
 Docker:
 
+- Run `scripts/docker-smoke.sh` first. It builds this checkout on fresh volumes
+  as a separate Compose project (`hcsmoke`, gateway on port 18443) with a
+  throwaway admin and master key, never reads your `.env`, and checks ingest
+  with OCR and headings, Search, Find All, citations, uploads and downloads,
+  MCP with a search-tier key, Ask and Research, then scans the logs and tears
+  the stack down. Every check must PASS. It needs about 60 GB free on the Docker
+  VM disk and takes 30–60 minutes, most of it building images. The
+  acceptance suite cannot target Compose, so this covers the automatable
+  areas; the steps below still cover the UI and first-run behaviour.
 - Give the Docker VM at least 12 GB of memory (8 GB cannot run the default local
   model; `llama-server` is OOM-killed on the first Ask) and start with
   `docker compose up --build`.
