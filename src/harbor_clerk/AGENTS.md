@@ -18,7 +18,7 @@ in `docs/architecture.md#ingestion-pipeline-stages`.
   `embed` fan out and **gate `finalize`**. `summarize` is a **background** stage
   on the `llm` queue and does not gate `finalize` (see `worker/pipeline.py`).
 - An embed the embedder cannot serve (`EmbedderUnavailableError`) is requeued
-  with a `retry_after` (`EMBED_RETRY_*`), not failed; a 4xx still fails (#619).
+  with a `retry_after` (`EMBED_RETRY_*`), not failed; a 4xx still fails (#619). One that gave up (`stage_gave_up`: `retry_exhausted`) is terminal until a reprocess: `advance_pipeline` never re-enqueues it (#865).
 - **Three queues: `io`, `cpu`, `llm`.** A new stage must be assigned to one, and
   every queue must have a subscriber — a queue nobody listens to silently
   swallows work (`tests/test_docker_compose_queues.py` guards it).
@@ -60,7 +60,7 @@ Compose stores originals on the filesystem backend (`originals` volume), mounted
 
 - The `documents` model is **flat**. There is no version table; reprocessing
   updates the row in place. Same SHA on a known path is a no-op; a changed SHA
-  reprocesses.
+  reprocesses. A change of `status` moves `updated_at` (a `@validates` hook, #618; the purge reads it as the delete time); a bulk or raw-SQL `status` write must set it itself.
 - `chunks.embedding` is `vector(768)` (Granite-R2). `schema_metadata` records
   the embedding model and dimension, and startup refuses a mismatch — changing
   the model requires a migration, not just a config edit.
