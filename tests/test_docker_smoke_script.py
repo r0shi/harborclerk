@@ -308,6 +308,38 @@ def test_final_summary_names_the_stage_that_failed(tmp_path):
     )
 
 
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+@pytest.mark.parametrize("rc", [0, 1])
+def test_cleanup_keeps_the_logs_only_when_the_run_failed(tmp_path, rc):
+    work, run_dir = tmp_path / "work", tmp_path / "run"
+    for d in (work, run_dir / "watch" / "smoke", run_dir / "staging", run_dir / "logs"):
+        d.mkdir(parents=True)
+    (run_dir / "logs" / "build.log").write_text("built")
+    (work / "admin").write_text("secret")
+    if rc == 0:
+        (work / "summary.json").write_text('{"passed": 1, "failed": 0, "exit": 0, "results": []}')
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "WORK": str(work),
+        "RUN_DIR": str(run_dir),
+        "WATCH": str(run_dir / "watch"),
+        "STAGING": str(run_dir / "staging"),
+        "LOGS": str(run_dir / "logs"),
+        "STAGE": "run",
+    }
+    # No smoke.env in WORK, so cleanup has no project to take down and calls no docker.
+    script = _shell_function("final_summary") + _shell_function("cleanup") + f"DC=(docker); (exit {rc}); cleanup"
+    proc = _bash(script, env=env)
+    assert proc.returncode == rc, proc
+    assert proc.stdout.splitlines()[-1].startswith("SUMMARY ")
+    assert not work.exists(), "the credentials outlive the run"
+    if rc == 0:
+        assert not run_dir.exists()
+    else:
+        assert (run_dir / "logs" / "build.log").exists() and f"logs kept: {run_dir / 'logs'}" in proc.stdout
+        assert not (run_dir / "watch").exists() and not (run_dir / "staging").exists()
+
+
 def test_the_summary_is_the_last_thing_the_script_prints():
     body = _shell_function("cleanup")
     tail = body[body.index('final_summary "$rc"') :].splitlines()[1:]
