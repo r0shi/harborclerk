@@ -637,6 +637,24 @@ def test_an_interrupt_is_a_failure_with_the_signal_exit_code(monkeypatch, exc, c
     assert got == code and data["exit"] == code and data["failed"] == 1, data
 
 
+def test_a_run_installs_the_signal_handlers_before_its_checks(monkeypatch, tmp_path):
+    order = []
+    monkeypatch.setattr(smoke, "install_signal_handlers", lambda: order.append("handlers"))
+    monkeypatch.setattr(smoke, "main", lambda run, summary_file=None: order.append("main") or 0)
+    (tmp_path / "admin").write_text("admin@x\npw\n")
+    for name, value in {
+        "SMOKE_BASE": "https://localhost:1",
+        "SMOKE_BUILD": "b",
+        "SMOKE_CREDS": str(tmp_path / "admin"),
+        "SMOKE_WATCH": str(tmp_path),
+        "SMOKE_MODEL": "m",
+        "SMOKE_STAGING": str(tmp_path),
+        "SMOKE_COMPOSE": "docker\ncompose",
+    }.items():
+        monkeypatch.setenv(name, value)
+    assert smoke.run_from_env() == 0 and order == ["handlers", "main"]
+
+
 def test_signal_handlers_raise_once_then_ignore_the_rest():
     import signal
 
