@@ -18,7 +18,6 @@ import os
 import select
 import signal
 import socket
-import subprocess
 import sys
 import textwrap
 import time
@@ -27,6 +26,7 @@ import types
 import pytest
 
 from harbor_clerk.worker import entry
+from tests import process_signals
 
 # Well under the supervisors' 10 s kill; the poll timeout the bug waited out is 30 s.
 EXIT_BUDGET_SECONDS = 5.0
@@ -81,59 +81,30 @@ _WORKER = textwrap.dedent(
 ).replace("MARKER", READY_MARKER)
 
 
-def _await_marker(proc: subprocess.Popen, deadline: float) -> bool:
-    """Read the child's stdout until the readiness marker, EOF or the deadline."""
-    while (remaining := deadline - time.monotonic()) > 0:
-        ready, _, _ = select.select([proc.stdout], [], [], min(remaining, 0.5))
-        if not ready:
-            if proc.poll() is not None:
-                return False
-            continue
-        line = proc.stdout.readline()
-        if not line:
-            return False  # EOF: the child exited
-        if line.strip() == READY_MARKER:
-            return True
-    return False
-
-
 @pytest.mark.parametrize("delivery", ["main-thread", "other-thread"])
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
 def test_idle_worker_exits_promptly_on_signal(signum, delivery, tmp_path):
     script = tmp_path / "idle_worker.py"
     script.write_text(_WORKER)
     stderr_path = tmp_path / "stderr.log"
-    with open(stderr_path, "w") as stderr_file:  # a file, so heavy logging cannot block the child
-        proc = subprocess.Popen(
-            [sys.executable, str(script)],
-            stdout=subprocess.PIPE,
-            stderr=stderr_file,
-            text=True,
-            env={**os.environ, "NATIVE_CONFIG_FILE": "", "HC_TEST_DELIVERY": delivery},
-        )
+    proc = process_signals.start(script, {"HC_TEST_DELIVERY": delivery}, stderr_path)
     try:
-        if not _await_marker(proc, time.monotonic() + READY_TIMEOUT_SECONDS):
+        ready, _ = process_signals.await_marker(proc, READY_MARKER, time.monotonic() + READY_TIMEOUT_SECONDS)
+        if not ready:
             proc.kill()
             proc.communicate(timeout=10)
             pytest.fail(f"worker never reached the idle wait; stderr: {stderr_path.read_text()[-2000:]}")
         time.sleep(0.5)  # let it settle into select() itself
-
-        sent = time.monotonic()
-        proc.send_signal(signum)
-        try:
-            out, _ = proc.communicate(timeout=EXIT_BUDGET_SECONDS)
-        except subprocess.TimeoutExpired:
-            pytest.fail(f"idle worker still running {EXIT_BUDGET_SECONDS} s after {signum.name} ({delivery})")
-        elapsed = time.monotonic() - sent
+        elapsed, out = process_signals.signal_and_wait(proc, signum, EXIT_BUDGET_SECONDS)
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.communicate(timeout=10)
 
     err = stderr_path.read_text()[-2000:]
+    assert elapsed is not None, f"idle worker still running {EXIT_BUDGET_SECONDS} s after {signum.name} ({delivery})"
     assert proc.returncode == 0, err
-    assert "exited" in out, err
-    assert elapsed < EXIT_BUDGET_SECONDS
+    assert b"exited" in out, err
 
 
 # --- in process ---------------------------------------------------------------
@@ -253,28 +224,60 @@ def test_drain_without_a_pipe_is_a_no_op(monkeypatch):
     entry._drain_wakeup_pipe()
 
 
-def test_main_restores_the_wakeup_fd(monkeypatch):
-    """main() leaves no wakeup fd or pipe behind (the in-process sentinel test runs it)."""
+def _current_wakeup_fd() -> int:
+    current = signal.set_wakeup_fd(-1)
+    signal.set_wakeup_fd(current)
+    return current
+
+
+@pytest.fixture
+def sandboxed_main(monkeypatch):
+    """entry.main() in-process with everything it would do to this process stubbed or rewound:
+    no sentinel check, logging setup, TMPDIR rewrite, tessdata setup or native log file, and
+    SHUTDOWN_GRACE_SECONDS (which main() overwrites from settings) restored afterwards."""
     from unittest.mock import MagicMock
 
-    before = signal.set_wakeup_fd(-1)
-    signal.set_wakeup_fd(before)
-    seen: list[int] = []
+    monkeypatch.setenv("NATIVE_CONFIG_FILE", "")
+    monkeypatch.setattr(entry, "SHUTDOWN_GRACE_SECONDS", entry.SHUTDOWN_GRACE_SECONDS)
+    monkeypatch.setattr(entry, "_shutdown", False)
+    monkeypatch.setattr(entry, "_check_sentinel", lambda: None)
+    monkeypatch.setattr(entry, "_resolve_tmpdir_symlinks", lambda: None)
+    monkeypatch.setattr("harbor_clerk.log_setup.setup_logging", lambda *a, **k: None)
+    monkeypatch.setattr("harbor_clerk.lang_packs.tesseract_setup.setup_unified_tessdata_dir", lambda: None)
+    monkeypatch.setattr(entry, "_get_listen_connection", MagicMock)
+    monkeypatch.setattr(sys, "argv", ["harbor-clerk-worker", "--queues", "io"])
+    return monkeypatch
+
+
+def test_main_restores_the_wakeup_fd(sandboxed_main):
+    """main() leaves no wakeup fd or pipe behind (the in-process sentinel test runs it)."""
+    before = _current_wakeup_fd()
+    seen: list[int | None] = []
 
     def _claim(stages):
         seen.append(entry._wakeup_r)
         entry._shutdown = True
 
-    monkeypatch.setattr(entry, "_shutdown", False)
-    monkeypatch.setattr(entry, "_check_sentinel", lambda: None)
-    monkeypatch.setattr(entry, "_get_listen_connection", MagicMock)
-    monkeypatch.setattr(entry, "claim_next_job", _claim)
-    monkeypatch.setattr("harbor_clerk.lang_packs.tesseract_setup.setup_unified_tessdata_dir", lambda: None)
-    monkeypatch.setattr(sys, "argv", ["harbor-clerk-worker", "--queues", "io"])
+    sandboxed_main.setattr(entry, "claim_next_job", _claim)
     entry.main()
 
     assert seen and seen[0] is not None  # the pipe was open while the loop ran
     assert entry._wakeup_r is None and entry._wakeup_w is None
-    current = signal.set_wakeup_fd(-1)
-    signal.set_wakeup_fd(current)
-    assert current == before
+    assert _current_wakeup_fd() == before
+
+
+def test_main_restores_the_wakeup_fd_when_it_raises(sandboxed_main):
+    """The outer finally runs on an error path too: the listen connection refused (database down).
+    Asserted here, before the conftest fixture rewinds the fd and could hide a leak."""
+    before = _current_wakeup_fd()
+
+    def _refuse():
+        assert entry._wakeup_r is not None  # installed before the failure
+        raise ConnectionError("database down")
+
+    sandboxed_main.setattr(entry, "_get_listen_connection", _refuse)
+    with pytest.raises(ConnectionError):
+        entry.main()
+
+    assert entry._wakeup_r is None and entry._wakeup_w is None
+    assert _current_wakeup_fd() == before

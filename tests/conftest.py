@@ -210,7 +210,7 @@ def _restore_worker_signal_state():
     entry = sys.modules.get("harbor_clerk.worker.entry")
     saved = None if entry is None else (entry._shutdown, entry._wakeup_r, entry._wakeup_w)
     yield
-    signal.set_wakeup_fd(wakeup_fd)
+    signal.set_wakeup_fd(-1)  # nothing points at a pipe while it is being closed
     for sig, handler in handlers.items():
         if handler is not None:  # None: installed outside Python, cannot be reinstalled
             signal.signal(sig, handler)
@@ -220,6 +220,18 @@ def _restore_worker_signal_state():
             if fd is not None and (saved is None or fd not in saved[1:]):
                 os.close(fd)
         entry._shutdown, entry._wakeup_r, entry._wakeup_w = saved if saved is not None else (False, None, None)
+    # Only a descriptor that is still open goes back: a number closed during the test (and
+    # perhaps reused since) would have the C signal handler write bytes into someone else's file.
+    if wakeup_fd != -1 and _fd_is_open(wakeup_fd):
+        signal.set_wakeup_fd(wakeup_fd)
+
+
+def _fd_is_open(fd: int) -> bool:
+    try:
+        os.fstat(fd)
+    except OSError:
+        return False
+    return True
 
 
 @pytest.fixture(autouse=True)
