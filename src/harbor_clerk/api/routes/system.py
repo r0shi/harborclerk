@@ -13,7 +13,9 @@ from urllib.parse import urlparse
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, field_validator
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import any_, bindparam, delete, func, select, text
+from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -1237,6 +1239,11 @@ async def _lock_documents_with_active_jobs(session: AsyncSession) -> list[uuid.U
     return list(result.scalars().all())
 
 
+def _locked_doc_ids_param(doc_ids: list[uuid.UUID]):
+    """``doc_ids`` as one ``uuid[]`` bind parameter, however many there are."""
+    return bindparam("locked_doc_ids", value=doc_ids, type_=ARRAY(PG_UUID(as_uuid=True)))
+
+
 @router.post("/system/clear-queue")
 async def clear_queue(
     admin: Principal = Depends(require_admin),
@@ -1251,7 +1258,10 @@ async def clear_queue(
     # (worker.pipeline.DOC_BEFORE_JOB_LOCK_ORDER): the job updates below
     # autoflush before the documents are written. Only the locked documents'
     # jobs are cancelled: a job queued after the lock (an advance enqueuing the
-    # next stage) belongs to a document this transaction does not hold.
+    # next stage) belongs to a document this transaction does not hold. The
+    # ids go as one uuid[] parameter: an expanding IN sends one bind parameter
+    # per id, and asyncpg refuses more than 32767, which is the backlog this
+    # route exists to clear.
     locked_doc_ids = await _lock_documents_with_active_jobs(session)
 
     # Cancel all queued/running jobs
@@ -1259,7 +1269,7 @@ async def clear_queue(
         select(IngestionJob)
         .join(Document, Document.doc_id == IngestionJob.doc_id)
         .where(
-            IngestionJob.doc_id.in_(locked_doc_ids),
+            IngestionJob.doc_id == any_(_locked_doc_ids_param(locked_doc_ids)),
             Document.status == "active",
             IngestionJob.status.in_([JobStatus.queued, JobStatus.running]),
             IngestionJob.pipeline_seq == Document.pipeline_seq,
