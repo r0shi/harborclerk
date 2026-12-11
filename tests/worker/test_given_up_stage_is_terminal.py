@@ -281,7 +281,8 @@ async def test_the_siblings_done_commit_itself_keeps_the_document_failed(db_sess
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["mark_stage_done", "advance_pipeline"])
-async def test_the_give_up_reason_wins_over_older_error_text(db_session, path):
+async def test_the_give_up_reason_wins_over_older_error_text(db_session, monkeypatch, path):
+    """Each writer on its own: the done commit with no advance after it, and the advance's restore."""
     from harbor_clerk.worker import pipeline
 
     doc_id = await _doc_in_fan_out(
@@ -296,6 +297,7 @@ async def test_the_give_up_reason_wins_over_older_error_text(db_session, path):
     )
 
     if path == "mark_stage_done":
+        monkeypatch.setattr(pipeline, "advance_pipeline", lambda _doc_id: None)
         mark_stage_done(doc_id, JobStage.entities)
     else:
         pipeline.advance_pipeline(doc_id)
