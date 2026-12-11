@@ -3,36 +3,52 @@
 The idle worker blocks in ``_wait_for_notify``'s ``select``. PEP 475 retries a
 select interrupted by a signal whose handler returns, so a handler that only set
 the stop flag left the worker asleep until the poll timeout (30 s), past the 10 s
-SIGKILL both supervisors apply. The handler now writes to a self-pipe that is in
-the select set.
+SIGKILL both supervisors apply; a signal the kernel delivered to another thread
+did not interrupt the select at all. main() now makes a pipe in the select set
+the process's ``signal.set_wakeup_fd``, which CPython's C handler writes to on
+whichever thread takes the signal.
 
-The worker runs as a real process through ``main()``, with only its database
-touchpoints stubbed: the listen connection is one end of a socketpair that
-never becomes readable, so nothing but the signal can end the wait. Every wait
-here is bounded.
+The process tests run the real ``main()`` with only its database touchpoints
+stubbed: the listen connection is one end of a socketpair that never becomes
+readable, so nothing but the signal can end the wait. The in-process tests drive
+``_wait_for_notify`` itself. Every wait here is bounded.
 """
 
 import os
 import select
 import signal
+import socket
 import subprocess
 import sys
 import textwrap
 import time
+import types
 
 import pytest
+
+from harbor_clerk.worker import entry
 
 # Well under the supervisors' 10 s kill; the poll timeout the bug waited out is 30 s.
 EXIT_BUDGET_SECONDS = 5.0
 READY_TIMEOUT_SECONDS = 60.0
+READY_MARKER = "hc-test-worker-idle"
 
 _WORKER = textwrap.dedent(
     """
+    import os
+    import signal
     import socket
     import sys
+    import threading
     from unittest.mock import MagicMock, patch
 
     from harbor_clerk.worker import entry
+
+    if os.environ["HC_TEST_DELIVERY"] == "other-thread":
+        # The shape of a native thread an ML library left running: the only thread
+        # that accepts the signal is not the one blocked in select().
+        threading.Thread(target=threading.Event().wait, daemon=True).start()
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
 
     quiet, _peer = socket.socketpair()  # never written: select sees no NOTIFY
     conn = MagicMock()
@@ -47,7 +63,7 @@ _WORKER = textwrap.dedent(
         global announced
         if not announced:
             announced = True
-            print("idle", flush=True)
+            print("MARKER", flush=True)
         return original_wait(c, timeout=timeout)
 
     with (
@@ -62,47 +78,203 @@ _WORKER = textwrap.dedent(
         entry.main()
     print("exited", flush=True)
     """
-)
+).replace("MARKER", READY_MARKER)
 
 
+def _await_marker(proc: subprocess.Popen, deadline: float) -> bool:
+    """Read the child's stdout until the readiness marker, EOF or the deadline."""
+    while (remaining := deadline - time.monotonic()) > 0:
+        ready, _, _ = select.select([proc.stdout], [], [], min(remaining, 0.5))
+        if not ready:
+            if proc.poll() is not None:
+                return False
+            continue
+        line = proc.stdout.readline()
+        if not line:
+            return False  # EOF: the child exited
+        if line.strip() == READY_MARKER:
+            return True
+    return False
+
+
+@pytest.mark.parametrize("delivery", ["main-thread", "other-thread"])
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
-def test_idle_worker_exits_promptly_on_signal(signum, tmp_path):
+def test_idle_worker_exits_promptly_on_signal(signum, delivery, tmp_path):
     script = tmp_path / "idle_worker.py"
     script.write_text(_WORKER)
-    proc = subprocess.Popen(
-        [sys.executable, str(script)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env={**os.environ, "NATIVE_CONFIG_FILE": ""},
-    )
+    stderr_path = tmp_path / "stderr.log"
+    with open(stderr_path, "w") as stderr_file:  # a file, so heavy logging cannot block the child
+        proc = subprocess.Popen(
+            [sys.executable, str(script)],
+            stdout=subprocess.PIPE,
+            stderr=stderr_file,
+            text=True,
+            env={**os.environ, "NATIVE_CONFIG_FILE": "", "HC_TEST_DELIVERY": delivery},
+        )
     try:
-        # Wait (bounded) for the worker to reach the idle wait.
-        deadline = time.monotonic() + READY_TIMEOUT_SECONDS
-        line = ""
-        while time.monotonic() < deadline and proc.poll() is None:
-            ready, _, _ = select.select([proc.stdout], [], [], 0.5)
-            if ready:
-                line = proc.stdout.readline().strip()
-                break
-        if line != "idle":
+        if not _await_marker(proc, time.monotonic() + READY_TIMEOUT_SECONDS):
             proc.kill()
-            _, err = proc.communicate(timeout=10)
-            pytest.fail(f"worker never reached the idle wait: {line!r}, stderr: {err}")
+            proc.communicate(timeout=10)
+            pytest.fail(f"worker never reached the idle wait; stderr: {stderr_path.read_text()[-2000:]}")
         time.sleep(0.5)  # let it settle into select() itself
 
         sent = time.monotonic()
         proc.send_signal(signum)
         try:
-            out, err = proc.communicate(timeout=EXIT_BUDGET_SECONDS)
+            out, _ = proc.communicate(timeout=EXIT_BUDGET_SECONDS)
         except subprocess.TimeoutExpired:
-            pytest.fail(f"idle worker still running {EXIT_BUDGET_SECONDS} s after {signum.name}")
+            pytest.fail(f"idle worker still running {EXIT_BUDGET_SECONDS} s after {signum.name} ({delivery})")
         elapsed = time.monotonic() - sent
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.communicate(timeout=10)
 
+    err = stderr_path.read_text()[-2000:]
     assert proc.returncode == 0, err
     assert "exited" in out, err
     assert elapsed < EXIT_BUDGET_SECONDS
+
+
+# --- in process ---------------------------------------------------------------
+
+
+class _Conn:
+    """The parts of a psycopg2 connection _wait_for_notify uses, over a socketpair."""
+
+    def __init__(self):
+        self.sock, self.peer = socket.socketpair()
+        self.notifies: list[str] = []
+        self.polls = 0
+
+    def fileno(self) -> int:
+        return self.sock.fileno()
+
+    def poll(self) -> None:
+        self.polls += 1
+        self.sock.setblocking(False)
+        try:
+            while self.sock.recv(512):
+                self.notifies.append("job_enqueued_io")
+        except BlockingIOError:
+            pass
+
+    def close(self) -> None:
+        self.sock.close()
+        self.peer.close()
+
+
+@pytest.fixture
+def conn():
+    c = _Conn()
+    yield c
+    c.close()
+
+
+@pytest.fixture
+def wakeup(monkeypatch):
+    """The worker's wake-up pipe installed as main() installs it, with its SIGTERM handler."""
+    monkeypatch.setattr(entry, "_shutdown", False)
+    previous = entry._install_wakeup_fd()
+    signal.signal(signal.SIGTERM, entry._handle_signal)  # restored by the conftest fixture
+    yield
+    entry._uninstall_wakeup_fd(previous)
+
+
+def _pipe_is_empty() -> bool:
+    try:
+        os.read(entry._wakeup_r, 1)
+    except BlockingIOError:
+        return True
+    return False
+
+
+def _select_raising_first(monkeypatch, signum) -> list[int]:
+    """Make the wait's first select() raise ``signum`` just before it blocks.
+
+    The handler runs at once and the C handler writes the wakeup fd, so this is a
+    signal landing after the loop's _shutdown check and before the select.
+    """
+    calls: list[int] = []
+
+    def _select(r, w, x, timeout):
+        calls.append(1)
+        if len(calls) == 1:
+            signal.raise_signal(signum)
+        return select.select(r, w, x, timeout)
+
+    monkeypatch.setattr(entry, "select_mod", types.SimpleNamespace(select=_select))
+    return calls
+
+
+def test_signal_between_check_and_select_wakes_the_wait(wakeup, conn, monkeypatch):
+    _select_raising_first(monkeypatch, signal.SIGTERM)
+    started = time.monotonic()
+    entry._wait_for_notify(conn, timeout=10)  # the select timeout bounds the test
+    assert time.monotonic() - started < 2
+    assert entry._shutdown is True
+    assert _pipe_is_empty()
+    assert conn.polls == 0
+
+
+def test_a_wake_that_is_not_a_shutdown_keeps_waiting(wakeup, conn, monkeypatch):
+    """SIGALRM (the stage alarm) also writes the wakeup fd: drained, and the wait goes on."""
+    previous = signal.signal(signal.SIGALRM, lambda *_: None)
+    try:
+        calls = _select_raising_first(monkeypatch, signal.SIGALRM)
+        started = time.monotonic()
+        entry._wait_for_notify(conn, timeout=1.0)
+        elapsed = time.monotonic() - started
+    finally:
+        signal.signal(signal.SIGALRM, previous)
+    assert 0.9 <= elapsed < 3, elapsed
+    assert len(calls) == 2  # woken once, then waited out the rest
+    assert entry._shutdown is False
+    assert _pipe_is_empty()
+    assert conn.polls == 0
+
+
+def test_a_notify_ends_the_wait(wakeup, conn):
+    conn.peer.send(b"n")
+    started = time.monotonic()
+    entry._wait_for_notify(conn, timeout=10)
+    assert time.monotonic() - started < 2
+    assert conn.polls == 1
+
+
+def test_drain_empties_the_pipe(wakeup):
+    os.write(entry._wakeup_w, b"\0" * 2000)
+    entry._drain_wakeup_pipe()
+    assert _pipe_is_empty()
+
+
+def test_drain_without_a_pipe_is_a_no_op(monkeypatch):
+    monkeypatch.setattr(entry, "_wakeup_r", None)
+    entry._drain_wakeup_pipe()
+
+
+def test_main_restores_the_wakeup_fd(monkeypatch):
+    """main() leaves no wakeup fd or pipe behind (the in-process sentinel test runs it)."""
+    from unittest.mock import MagicMock
+
+    before = signal.set_wakeup_fd(-1)
+    signal.set_wakeup_fd(before)
+    seen: list[int] = []
+
+    def _claim(stages):
+        seen.append(entry._wakeup_r)
+        entry._shutdown = True
+
+    monkeypatch.setattr(entry, "_shutdown", False)
+    monkeypatch.setattr(entry, "_check_sentinel", lambda: None)
+    monkeypatch.setattr(entry, "_get_listen_connection", MagicMock)
+    monkeypatch.setattr(entry, "claim_next_job", _claim)
+    monkeypatch.setattr("harbor_clerk.lang_packs.tesseract_setup.setup_unified_tessdata_dir", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["harbor-clerk-worker", "--queues", "io"])
+    entry.main()
+
+    assert seen and seen[0] is not None  # the pipe was open while the loop ran
+    assert entry._wakeup_r is None and entry._wakeup_w is None
+    current = signal.set_wakeup_fd(-1)
+    signal.set_wakeup_fd(current)
+    assert current == before

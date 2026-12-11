@@ -193,6 +193,36 @@ def _reset_global_settings_singleton():
 
 
 @pytest.fixture(autouse=True)
+def _restore_worker_signal_state():
+    """Rewind what the worker's main() and its signal handler leave in this process.
+
+    main() installs _handle_signal for SIGTERM/SIGINT and a wake-up pipe as the
+    process's signal.set_wakeup_fd (#887); its finally restores the wakeup fd, but
+    a test that drives main() or _handle_signal in-process could still leak the
+    handlers, the pipe globals or a set _shutdown into every later test. Restored
+    after each test, suite-wide, from what was there before it.
+    """
+    import signal
+
+    handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    wakeup_fd = signal.set_wakeup_fd(-1)
+    signal.set_wakeup_fd(wakeup_fd)
+    entry = sys.modules.get("harbor_clerk.worker.entry")
+    saved = None if entry is None else (entry._shutdown, entry._wakeup_r, entry._wakeup_w)
+    yield
+    signal.set_wakeup_fd(wakeup_fd)
+    for sig, handler in handlers.items():
+        if handler is not None:  # None: installed outside Python, cannot be reinstalled
+            signal.signal(sig, handler)
+    entry = sys.modules.get("harbor_clerk.worker.entry")
+    if entry is not None:
+        for fd in (entry._wakeup_r, entry._wakeup_w):
+            if fd is not None and (saved is None or fd not in saved[1:]):
+                os.close(fd)
+        entry._shutdown, entry._wakeup_r, entry._wakeup_w = saved if saved is not None else (False, None, None)
+
+
+@pytest.fixture(autouse=True)
 def _reset_fake_imap_class_state():
     """Reset FakeIMAP's class-level response staging before AND after every
     test, suite-wide.
