@@ -100,13 +100,21 @@ class Document(Base):
         date until something happens to the row. A bulk ``update()`` or raw SQL
         write of ``status`` bypasses this and must set ``updated_at`` itself.
 
-        Judged against the committed status (attribute history, no SQL): a new
-        object (constructor kwargs) is left alone, a write of the status the row
-        already has is no change, and a write back to it within one flush
-        (``deleted`` then ``active``) undoes this hook's own bump, back to the
-        loaded ``updated_at``; with ``updated_at`` not loaded (expired, or never
-        read) there is nothing to go back to, and the bump stays. A status that
-        was never loaded counts as changed.
+        Judged against the status as last flushed (attribute history, no SQL):
+        a new object (constructor kwargs) is left alone, a write of the status
+        the row already has is no change, and a status that was never loaded
+        counts as changed. A change replaces any ``updated_at`` written earlier
+        in the same unit of work.
+
+        A write back before the next flush (``deleted`` then ``active``) undoes
+        this hook's own bump: ``updated_at`` returns to the value last loaded or
+        flushed, not to one written by hand before the first status write (the
+        bump already replaced it). One written by hand after the bump is kept.
+        With ``updated_at`` not loaded (expired, or never read) there is nothing
+        to return to, and the bump stays. A flush between the two writes (any
+        query autoflushes, so in async code usually) makes the write back a
+        change of its own, and ``updated_at`` moves though the status ends
+        where it started.
         """
         state = inspect(self)
         if not state.has_identity:

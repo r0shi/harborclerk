@@ -111,7 +111,8 @@ async def test_a_round_trip_within_one_flush_leaves_updated_at(db_session):
 
 
 async def test_a_round_trip_keeps_an_updated_at_set_by_hand_in_between(db_session):
-    """Only the hook's own bump is undone, never a value someone else wrote."""
+    """The undo reverts the hook's own bump only: a value written by hand after the bump is kept.
+    (One written before the first status write was already replaced by the bump; see the hook.)"""
     doc = await _stored_document(db_session)
     doc = await _reloaded(db_session, doc.doc_id)
     pinned = datetime(2021, 6, 1, tzinfo=UTC)
