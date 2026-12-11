@@ -126,7 +126,11 @@ def claim_superseded(doc_id: uuid.UUID, stage: JobStage, job_started_at) -> bool
 # `_record_job_failure` and `_record_embed_unavailable_job`, and the
 # clear-queue route; a single flush of both orders them so already
 # (documents before ingestion_jobs, by the foreign key). `claim_next_job`
-# locks both with SKIP LOCKED and never waits.
+# locks both with SKIP LOCKED and never waits. A document lock is FOR NO KEY
+# UPDATE (`with_for_update(key_share=True)`), the lock an UPDATE takes: plain
+# FOR UPDATE also waits on the KEY SHARE an insert referencing the document
+# holds (entities, links, uploads, jobs). A sync helper that takes one runs off
+# the event loop when an async route calls it (`asyncio.to_thread`).
 DOC_BEFORE_JOB_LOCK_ORDER = "documents, then ingestion_jobs"
 
 # stage → (queue_name, timeout_seconds, pipeline_status_while_running)
