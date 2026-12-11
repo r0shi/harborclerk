@@ -154,3 +154,76 @@ async def test_restore_documents_for_relabeled(db_session, watched_label):
     assert restored == 1
     await db_session.refresh(email_doc)
     assert email_doc.status == "active"
+
+
+# --- updated_at moves with status (#618) ---
+
+_LONG_AGO = datetime(2020, 1, 1, tzinfo=UTC)
+
+
+async def _email_with_attachment(db_session, watched_label, *, status, msg_status, tag):
+    email_doc = Document(
+        title="Email",
+        canonical_filename="email.eml",
+        sha256=tag * 32,
+        pipeline_status=PipelineStatus.ready,
+        mime_type="message/rfc822",
+        status=status,
+        email_message_id=f"<{tag.hex()}@example.com>",
+        updated_at=_LONG_AGO,
+    )
+    db_session.add(email_doc)
+    await db_session.flush()
+    attachment = Document(
+        title="a.pdf",
+        canonical_filename="a.pdf",
+        sha256=tag * 31 + b"\x01",
+        pipeline_status=PipelineStatus.ready,
+        mime_type="application/pdf",
+        status=status,
+        email_parent_doc_id=email_doc.doc_id,
+        updated_at=_LONG_AGO,
+    )
+    db_session.add(attachment)
+    db_session.add(
+        WatchedMessage(
+            label_id=watched_label.label_id,
+            message_id=f"<{tag.hex()}@example.com>",
+            imap_uid=1,
+            eml_sha256=tag * 32,
+            email_doc_id=email_doc.doc_id,
+            status=msg_status,
+            unlabeled_at=datetime.now(UTC) if msg_status == "unlabeled" else None,
+        )
+    )
+    await db_session.commit()
+    return email_doc, attachment
+
+
+async def test_soft_delete_moves_updated_at(db_session, watched_label):
+    email_doc, attachment = await _email_with_attachment(
+        db_session, watched_label, status="active", msg_status="unlabeled", tag=b"\x61"
+    )
+    assert email_doc.updated_at == _LONG_AGO
+
+    assert await soft_delete_documents_for_unlabeled(db_session, watched_label) == 2
+    await db_session.commit()
+
+    for doc in (email_doc, attachment):
+        await db_session.refresh(doc)
+        assert doc.status == "deleted"
+        assert doc.updated_at > _LONG_AGO
+
+
+async def test_restore_moves_updated_at(db_session, watched_label):
+    email_doc, attachment = await _email_with_attachment(
+        db_session, watched_label, status="deleted", msg_status="active", tag=b"\x62"
+    )
+
+    assert await restore_documents_for_relabeled(db_session, watched_label) == 2
+    await db_session.commit()
+
+    for doc in (email_doc, attachment):
+        await db_session.refresh(doc)
+        assert doc.status == "active"
+        assert doc.updated_at > _LONG_AGO

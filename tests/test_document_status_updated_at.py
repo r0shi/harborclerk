@@ -1,0 +1,100 @@
+"""#618: a write of `documents.status` moves `updated_at`.
+
+The watcher and mail lifecycle paths are covered beside their own tests
+(`tests/watcher/test_events.py`, `tests/mail/test_document_lifecycle.py`).
+"""
+
+import hashlib
+import uuid
+from datetime import UTC, datetime
+
+from sqlalchemy import select
+
+from harbor_clerk.models import Document
+from harbor_clerk.models.enums import PipelineStatus
+from tests.conftest import auth_header
+
+LONG_AGO = datetime(2020, 1, 1, tzinfo=UTC)
+
+
+async def _stored_document(db_session, *, status: str = "active") -> Document:
+    doc = Document(
+        title="t",
+        canonical_filename="t.txt",
+        status=status,
+        sha256=hashlib.sha256(uuid.uuid4().bytes).digest(),
+        pipeline_status=PipelineStatus.ready,
+        mime_type="text/plain",
+        updated_at=LONG_AGO,
+    )
+    db_session.add(doc)
+    await db_session.commit()
+    return doc
+
+
+async def _reloaded(db_session, doc_id) -> Document:
+    db_session.expire_all()
+    return (await db_session.execute(select(Document).where(Document.doc_id == doc_id))).scalar_one()
+
+
+async def test_a_new_document_keeps_the_updated_at_it_was_given(db_session):
+    """The constructor's status kwarg is not a change: an email's pinned updated_at stays.
+
+    updated_at is passed before status, so a bump on construction would overwrite it.
+    """
+    doc = Document(
+        updated_at=LONG_AGO,
+        status="active",
+        title="t",
+        canonical_filename="t.txt",
+        sha256=hashlib.sha256(uuid.uuid4().bytes).digest(),
+        pipeline_status=PipelineStatus.ready,
+        mime_type="text/plain",
+    )
+    assert doc.updated_at == LONG_AGO
+    db_session.add(doc)
+    await db_session.commit()
+    assert (await _reloaded(db_session, doc.doc_id)).updated_at == LONG_AGO
+
+
+async def test_writing_the_status_a_document_already_has_leaves_updated_at(db_session):
+    doc = await _stored_document(db_session)
+    doc = await _reloaded(db_session, doc.doc_id)
+    doc.status = "active"
+    await db_session.commit()
+    assert (await _reloaded(db_session, doc.doc_id)).updated_at == LONG_AGO
+
+
+async def test_a_status_write_on_an_expired_document_moves_updated_at(db_session):
+    """A write whose old value was never loaded counts as a change."""
+    doc = await _stored_document(db_session)
+    db_session.expire(doc)
+    doc.status = "deleted"
+    await db_session.commit()
+    after = await _reloaded(db_session, doc.doc_id)
+    assert (after.status, after.updated_at > LONG_AGO) == ("deleted", True)
+
+
+async def test_delete_route_moves_updated_at(client, db_session, admin_user, admin_token):
+    doc = await _stored_document(db_session)
+
+    resp = await client.delete(f"/api/docs/{doc.doc_id}", headers=auth_header(admin_token))
+    assert resp.status_code in (200, 204), resp.text
+
+    after = await _reloaded(db_session, doc.doc_id)
+    assert after.status == "deleted"
+    assert after.updated_at > LONG_AGO
+
+
+async def test_purge_run_spares_a_document_deleted_today_whose_last_change_was_long_ago(
+    client, db_session, admin_user, admin_token
+):
+    """The 60-day purge reads updated_at as the soft-delete time: a fresh delete is not purged."""
+    doc = await _stored_document(db_session)
+    resp = await client.delete(f"/api/docs/{doc.doc_id}", headers=auth_header(admin_token))
+    assert resp.status_code in (200, 204), resp.text
+
+    resp = await client.post("/api/system/purge-run", headers=auth_header(admin_token))
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["purged"] == 0
+    assert (await _reloaded(db_session, doc.doc_id)).status == "deleted"

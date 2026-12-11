@@ -1,9 +1,10 @@
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Enum, ForeignKey, Integer, LargeBinary, Text, text
+from sqlalchemy import BigInteger, Boolean, DateTime, Enum, ForeignKey, Integer, LargeBinary, Text, inspect, text
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, validates
+from sqlalchemy.orm.base import NO_VALUE
 
 from harbor_clerk.models.base import Base, created_at, updated_at, uuid_pk
 from harbor_clerk.models.enums import PipelineStatus
@@ -85,3 +86,25 @@ class Document(Base):
 
     created_at: Mapped[created_at]
     updated_at: Mapped[updated_at]
+
+    @validates("status")
+    def _status_change_moves_updated_at(self, _key: str, value: str) -> str:
+        """A change of ``status`` on a stored row also moves ``updated_at`` (#618).
+
+        ``updated_at`` is the row's "something happened" signal, and the 60-day
+        purge (``/system/purge-run``) reads it as the time of a soft delete. Every
+        ORM write of ``status`` (DELETE route, mail label lifecycle, watcher
+        hide/restore) passes through here, so none can skip it. Not a column
+        ``onupdate``: that would also move it on every pipeline write and on
+        topic assignment, and an email's ``updated_at`` is pinned to its send
+        date until something happens to the row. A new object (constructor
+        kwargs) is left alone; so is a write of the value already loaded. A bulk
+        ``update()`` or raw SQL write of ``status`` bypasses this and must set
+        ``updated_at`` itself.
+        """
+        state = inspect(self)
+        if state.has_identity:
+            loaded = state.attrs.status.loaded_value
+            if loaded is NO_VALUE or loaded != value:
+                self.updated_at = datetime.now(UTC)
+        return value
