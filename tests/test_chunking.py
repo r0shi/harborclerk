@@ -429,3 +429,40 @@ def test_split_issue_example_has_no_tail_chunk():
 def test_split_last_chunk_reaching_the_end_is_the_last_chunk():
     text = "y" * 1700  # chunks (0, 1000) and (850, 1700); nothing after the second
     assert _split_text(text, target=1000, overlap=150) == [(0, 1000), (850, 1700)]
+
+
+# --- across the whole allowed range of overlap (#916) ---
+#
+# Settings clamps an overlap of chunk_target_size // 2 or more under the bound: a chunk ends in
+# the upper half of its window, so under that bound each chunk starts and ends
+# after the one before. Every overlap the setting allows must keep the
+# properties above, for small and large targets, at the bound and just under it.
+
+
+def _allowed_overlaps(target: int) -> list[int]:
+    top = target // 2 - 1
+    return sorted({0, 1, top // 4, top // 2, (3 * top) // 4, top - 1, top} & set(range(top + 1)))
+
+
+_RANGE_TARGETS = [2, 3, 7, 64, 65, 200, 1000, 1001]
+_RANGE_CASES = [(t, o) for t in _RANGE_TARGETS for o in _allowed_overlaps(t)]
+
+
+@pytest.mark.parametrize(("target", "overlap"), _RANGE_CASES, ids=[f"t{t}-o{o}" for t, o in _RANGE_CASES])
+def test_split_is_well_formed_across_the_allowed_overlap_range(target, overlap):
+    sentence = "The quick brown fox jumps over the lazy dog. "
+    paragraph = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. " * 6 + "\n\n"
+    texts = [
+        sentence * 120,
+        paragraph * 25,
+        "z" * (5 * target + 3),
+        ("a  \n\n   \t  b " * 300),
+        "Intro.\n\n```\n" + "code();\n" * 120 + "```\n\n" + sentence * 40,
+        _page_text([f"Page {n}. " + sentence * (3 + 5 * n) for n in range(8)]),
+    ]
+    texts += [("lorem ipsum dolor sit amet. " * 400)[:length] for length in (1, target - 1, target, target + 1)]
+    for text in texts:
+        if not text:
+            continue
+        ranges = _split_text(text, target=target, overlap=overlap, code_fence_ranges=_find_code_fence_ranges(text))
+        _assert_well_formed(text, ranges, overlap=overlap)

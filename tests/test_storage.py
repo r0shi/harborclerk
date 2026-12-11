@@ -427,3 +427,119 @@ def test_get_storage_refuses_an_unvalidated_unknown_backend(fresh_storage, monke
     monkeypatch.setattr(storage_mod, "_storage", None)
     with pytest.raises(ValueError, match="filesystem or minio"):
         storage_mod.get_storage()
+
+
+# --- Key containment (#853) ---
+
+
+@pytest.mark.parametrize(
+    "key", ["originals/doc/..", "originals/doc/.", "..", ".", "originals/../x", "a//b", "a/b/", "/a", ""]
+)
+def test_fs_path_refuses_a_dot_or_empty_segment(fs_backend, key):
+    fs_backend.ensure_bucket("b")
+    with pytest.raises(ValueError, match="segment"):
+        fs_backend.put_object("b", key, io.BytesIO(b"x"), 1)
+
+
+@pytest.mark.parametrize("bucket", ["..", ".", "", "/etc", "b/..", "a//b", "a/"])
+def test_fs_path_refuses_a_bucket_with_an_unsafe_segment(fs_backend, bucket):
+    with pytest.raises(ValueError, match="bucket"):
+        fs_backend.get_object(bucket, "hosts")
+
+
+def test_a_nested_bucket_still_works_end_to_end(fs_backend, tmp_path):
+    """MINIO_BUCKET=harbor/originals was a nested directory before #853, and stays one."""
+    fs_backend.ensure_bucket("harbor/originals")
+    fs_backend.put_object("harbor/originals", "docs/d1/a.pdf", io.BytesIO(b"pdf"), 3)
+    assert (tmp_path / "harbor" / "originals" / "docs" / "d1" / "a.pdf").read_bytes() == b"pdf"
+    assert fs_backend.object_exists("harbor/originals", "docs/d1/a.pdf") is True
+    assert fs_backend.get_object("harbor/originals", "docs/d1/a.pdf").read() == b"pdf"
+    assert [o["key"] for o in fs_backend.list_objects("harbor/originals", recursive=True)] == ["docs/d1/a.pdf"]
+    fs_backend.remove_object("harbor/originals", "docs/d1/a.pdf")
+    assert fs_backend.object_exists("harbor/originals", "docs/d1/a.pdf") is False
+
+
+@pytest.mark.parametrize("key", ["..", "a/../..", "a/..", "/abs"])
+def test_fs_path_containment_holds_even_without_the_segment_rule(fs_backend, monkeypatch, key):
+    """The lexical containment check is its own guard, not only a consequence of is_safe_key."""
+    import harbor_clerk.storage as storage_mod
+
+    monkeypatch.setattr(storage_mod, "is_safe_key", lambda _key: True)
+    fs_backend.ensure_bucket("b")
+    with pytest.raises(ValueError, match="outside"):
+        fs_backend._path("b", key)
+
+
+def test_object_exists_is_false_for_a_refused_key(fs_backend):
+    """The startup check samples stored keys; a legacy bad one is missing, not a crash."""
+    fs_backend.ensure_bucket("b")
+    assert fs_backend.object_exists("b", "") is False
+    assert fs_backend.object_exists("b", "a/..") is False
+
+
+def test_a_subdirectory_symlinked_to_another_volume_works_end_to_end(fs_backend, tmp_path):
+    """`originals/docs` moved elsewhere and linked back: every object under it still reads, writes and deletes."""
+    fs_backend.ensure_bucket("b")
+    elsewhere = tmp_path / "other-volume" / "docs"
+    elsewhere.mkdir(parents=True)
+    (tmp_path / "b" / "docs").symlink_to(elsewhere)
+
+    fs_backend.put_object("b", "docs/d1/a.pdf", io.BytesIO(b"pdf"), 3)
+    assert (elsewhere / "d1" / "a.pdf").read_bytes() == b"pdf"
+    assert fs_backend.object_exists("b", "docs/d1/a.pdf") is True
+    assert fs_backend.get_object("b", "docs/d1/a.pdf").read() == b"pdf"
+    fs_backend.remove_object("b", "docs/d1/a.pdf")
+    assert fs_backend.object_exists("b", "docs/d1/a.pdf") is False
+    assert (tmp_path / "b" / "docs").is_symlink(), "the link itself is left in place"
+
+
+def test_fs_path_admits_a_dotted_name_that_is_not_a_dot_segment(fs_backend):
+    fs_backend.ensure_bucket("b")
+    for key in ["a/...eml", "a/..eml", "a/.hidden", "a/b..c"]:
+        fs_backend.put_object("b", key, io.BytesIO(b"x"), 1)
+        assert fs_backend.get_object("b", key).read() == b"x"
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("report.pdf", "report.pdf"),
+        ("dir/report.pdf", "report.pdf"),
+        ("..", "file"),
+        (".", "file"),
+        ("", "file"),
+        (None, "file"),
+        ("dir/..", "file"),
+        ("dir/", "file"),
+        ("...", "..."),
+        (".hidden", ".hidden"),
+        (".partial-notes.txt", "_.partial-notes.txt"),
+        ("dir/.partial-x", "_.partial-x"),
+    ],
+)
+def test_safe_object_name(name, expected):
+    from harbor_clerk.storage import safe_object_name
+
+    assert safe_object_name(name) == expected
+
+
+def test_a_refused_key_is_a_missing_object(fs_backend):
+    """A refused key names no object: FileNotFoundError, as a missing file is, so a stage reading a
+    legacy row fails "unreadable"; still a ValueError for the callers that catch the refusal."""
+    from harbor_clerk.document_failure import FailureFamily, explain_failure
+    from harbor_clerk.error_text import describe_error
+    from harbor_clerk.storage import StorageKeyRefused
+
+    fs_backend.ensure_bucket("b")
+    for key in ("originals/doc/..", "a//b"):
+        with pytest.raises(FileNotFoundError) as caught:
+            fs_backend.get_object("b", key)
+        assert isinstance(caught.value, StorageKeyRefused) and isinstance(caught.value, ValueError)
+        assert explain_failure(describe_error(caught.value)).family == FailureFamily.unreadable
+
+
+def test_a_refused_bucket_is_not_a_missing_object(fs_backend):
+    """A bad bucket is a configuration error, not a missing object."""
+    with pytest.raises(ValueError) as caught:
+        fs_backend.get_object("..", "a.pdf")
+    assert not isinstance(caught.value, FileNotFoundError)

@@ -92,6 +92,67 @@ async def test_create_email_document_persists_metadata(db_session, watched_label
     assert doc.original_object_key.endswith(".eml")
 
 
+@pytest.mark.parametrize("name", ["..", "."])
+async def test_create_attachment_documents_stores_a_dot_named_attachment_under_a_file_name(
+    db_session, watched_label, name
+):
+    """An attachment named `.` or `..` would make its key name a directory (#853)."""
+    from harbor_clerk.storage import get_storage
+
+    parent = Document(
+        title="Parent email",
+        canonical_filename="parent.eml",
+        sha256=b"\x02" * 32,
+        pipeline_status=PipelineStatus.queued,
+        mime_type="message/rfc822",
+        email_message_id="<dot@example.com>",
+        email_label_path=watched_label.label_path,
+    )
+    db_session.add(parent)
+    await db_session.flush()
+    parsed = EmailParseResult(
+        message_id="<dot@example.com>",
+        subject="Parent email",
+        from_address="alice@example.com",
+        from_name="Alice",
+        date_sent=datetime(2026, 4, 30, tzinfo=UTC),
+        attachments=[AttachmentSpec(filename=name, mime_type="text/plain", content=b"dot-named attachment")],
+    )
+
+    [doc] = await create_attachment_documents(db_session, parsed=parsed, parent_doc=parent, label=watched_label)
+
+    assert doc.original_object_key == f"originals/{doc.doc_id}/untitled"
+    assert get_storage().get_object(doc.original_bucket, doc.original_object_key).read() == b"dot-named attachment"
+
+
+@pytest.mark.parametrize(("subject", "stem"), [("..", "untitled"), (".partial-x", "_.partial-x")])
+async def test_create_email_document_keys_a_dot_or_partial_subject_under_a_listed_file_name(
+    db_session, watched_label, subject, stem
+):
+    """The .eml key comes from the subject (#853): `..` is no name, and a `.partial-` name is one
+    the backends hide from listings."""
+    from harbor_clerk.storage import get_storage
+
+    parsed = EmailParseResult(
+        message_id=f"<subject-{stem}@example.com>",
+        subject=subject,
+        from_address="alice@example.com",
+        from_name="Alice",
+        date_sent=datetime(2026, 4, 30, tzinfo=UTC),
+        body_text="Body",
+    )
+    eml = f"Subject: {subject}\r\n\r\nBody".encode()
+    doc = await create_email_document(
+        db_session, parsed=parsed, eml_bytes=eml, eml_sha256=hashlib.sha256(eml).digest(), label=watched_label
+    )
+
+    assert doc.original_object_key == f"originals/{doc.doc_id}/{stem}.eml"
+    storage = get_storage()
+    assert storage.get_object(doc.original_bucket, doc.original_object_key).read() == eml
+    listed = storage.list_objects(doc.original_bucket, prefix=f"originals/{doc.doc_id}/", recursive=True)
+    assert [o["key"] for o in listed] == [doc.original_object_key]
+
+
 async def test_create_attachment_documents_links_to_parent(db_session, watched_label):
     # Set up parent email Document
     parent = Document(

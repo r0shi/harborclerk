@@ -1,3 +1,6 @@
+import pytest
+
+
 def test_watch_root_default_empty():
     from harbor_clerk.config import Settings
 
@@ -200,3 +203,165 @@ def test_refresh_cli_access_setting_key_absent_leaves_unchanged(monkeypatch, tmp
     assert _config.get_settings().enable_cli_access is True
     refresh_cli_access_setting()
     assert _config.get_settings().enable_cli_access is True
+
+
+# --- chunk_overlap is under half of chunk_target_size (#916) ---
+#
+# Out-of-range values are clamped with a warning, never refused: like
+# LLM_CONTEXT_TOKENS, a bad value in `.env` must not crash-loop every service.
+
+
+def _chunk_settings(monkeypatch, **env):
+    from harbor_clerk.config import Settings
+
+    for name in ("CHUNK_TARGET_SIZE", "CHUNK_OVERLAP", "NATIVE_CONFIG_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, str(value))
+    return Settings()
+
+
+@pytest.mark.parametrize(
+    ("target", "overlap"), [(1000, 499), (1000, 0), (1000, 150), (200, 99), (2, 0), (3, 0), (65, 31)]
+)
+def test_chunk_overlap_under_half_the_target_is_kept(monkeypatch, caplog, target, overlap):
+    s = _chunk_settings(monkeypatch, CHUNK_TARGET_SIZE=target, CHUNK_OVERLAP=overlap)
+    assert (s.chunk_target_size, s.chunk_overlap) == (target, overlap)
+    assert "chunk_" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("target", "overlap", "clamped"),
+    [(1000, 500, 499), (1000, 900, 499), (1000, 5000, 499), (65, 32, 31), (2, 1, 0), (400, 200, 199)],
+)
+def test_chunk_overlap_of_half_the_target_or_more_is_clamped_with_a_warning(
+    monkeypatch, caplog, target, overlap, clamped
+):
+    s = _chunk_settings(monkeypatch, CHUNK_TARGET_SIZE=target, CHUNK_OVERLAP=overlap)
+    assert (s.chunk_target_size, s.chunk_overlap) == (target, clamped)
+    assert f"chunk_overlap={overlap} is not under half of chunk_target_size={target}" in caplog.text
+    assert f"using {clamped}" in caplog.text
+
+
+def test_a_small_target_alone_clamps_the_default_overlap(monkeypatch, caplog):
+    """CHUNK_TARGET_SIZE=300 alone, which main accepted, still starts: the default 150 becomes 149."""
+    s = _chunk_settings(monkeypatch, CHUNK_TARGET_SIZE=300)
+    assert (s.chunk_target_size, s.chunk_overlap) == (300, 149)
+    assert "chunk_overlap=150 is not under half of chunk_target_size=300" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("env", "expected", "logged"),
+    [
+        ({"CHUNK_OVERLAP": -1}, (1000, 0), "chunk_overlap=-1 is negative; using 0"),
+        ({"CHUNK_TARGET_SIZE": 1}, (1000, 150), "chunk_target_size=1 is under 2; using the default, 1000"),
+        ({"CHUNK_TARGET_SIZE": 0}, (1000, 150), "chunk_target_size=0 is under 2; using the default, 1000"),
+    ],
+)
+def test_a_negative_overlap_or_a_target_under_two_is_replaced_with_a_warning(
+    monkeypatch, caplog, env, expected, logged
+):
+    s = _chunk_settings(monkeypatch, **env)
+    assert (s.chunk_target_size, s.chunk_overlap) == expected
+    assert logged in caplog.text
+
+
+def test_split_at_the_clamped_settings_is_well_formed(monkeypatch):
+    """What the clamp exists for: the settings it yields keep the splitter's properties."""
+    from harbor_clerk.worker.stages.chunk import _split_text
+
+    s = _chunk_settings(monkeypatch, CHUNK_TARGET_SIZE=1000, CHUNK_OVERLAP=900)
+    text = " ".join(("a", "bb", "ccc", "dddd", "the.")[i % 5] for i in range(3000))
+    ranges = _split_text(text, target=s.chunk_target_size, overlap=s.chunk_overlap)
+    for i, (s1, e1) in enumerate(ranges):
+        for j, (s2, e2) in enumerate(ranges):
+            assert i == j or not (s2 <= s1 and e1 <= e2), f"chunk {i} lies inside chunk {j}"
+    assert all(e1 - s2 == s.chunk_overlap for (_, e1), (s2, _) in zip(ranges, ranges[1:]))
+
+
+def _overlay(monkeypatch, tmp_path, payload: dict, **env):
+    import json
+
+    from harbor_clerk.config import _apply_to
+
+    config_file = tmp_path / "config.json"
+    config_file.write_text(json.dumps(payload))
+    s = _chunk_settings(monkeypatch, NATIVE_CONFIG_FILE=config_file, **env)
+    _apply_to(s)
+    return s
+
+
+def test_config_json_clamps_an_overlap_of_half_the_target(monkeypatch, tmp_path, caplog):
+    s = _overlay(monkeypatch, tmp_path, {"chunk_overlap": 500})
+    assert (s.chunk_target_size, s.chunk_overlap) == (1000, 499)
+    assert "chunk_overlap=500 is not under half of chunk_target_size=1000" in caplog.text
+
+
+def test_config_json_clamps_the_overlap_against_a_smaller_target(monkeypatch, tmp_path, caplog):
+    s = _overlay(monkeypatch, tmp_path, {"chunk_target_size": 300})
+    assert (s.chunk_target_size, s.chunk_overlap) == (300, 149)
+    assert "chunk_overlap=150 is not under half of chunk_target_size=300" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"chunk_target_size": 200, "chunk_overlap": 50},  # the target alone is too small for the old overlap
+        {"chunk_overlap": 600, "chunk_target_size": 1600},  # the overlap alone is too big for the old target
+    ],
+)
+def test_config_json_applies_a_pair_valid_together_in_either_order(monkeypatch, tmp_path, caplog, payload):
+    s = _overlay(monkeypatch, tmp_path, payload)
+    assert (s.chunk_target_size, s.chunk_overlap) == (payload["chunk_target_size"], payload["chunk_overlap"])
+    assert "not under half" not in caplog.text
+
+
+# The environment and config.json layer: the clamp judges the pair in effect after both.
+
+
+def _effective(monkeypatch, tmp_path, payload: dict, **env):
+    import json
+
+    from harbor_clerk import config as _config
+
+    config_file = tmp_path / "config.json"
+    config_file.write_text(json.dumps(payload))
+    for name in ("CHUNK_TARGET_SIZE", "CHUNK_OVERLAP"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, str(value))
+    monkeypatch.setenv("NATIVE_CONFIG_FILE", str(config_file))
+    monkeypatch.setattr(_config, "_settings", None)
+    s = _config.get_settings()
+    return s.chunk_target_size, s.chunk_overlap
+
+
+def test_an_env_overlap_that_the_config_json_target_makes_valid_is_kept(monkeypatch, tmp_path, caplog):
+    assert _effective(monkeypatch, tmp_path, {"chunk_target_size": 1600}, CHUNK_OVERLAP=600) == (1600, 600)
+    assert "not under half" not in caplog.text
+
+
+def test_an_env_target_that_the_config_json_overlap_fits_is_kept(monkeypatch, tmp_path, caplog):
+    assert _effective(monkeypatch, tmp_path, {"chunk_overlap": 50}, CHUNK_TARGET_SIZE=200) == (200, 50)
+    assert "not under half" not in caplog.text
+
+
+def test_a_config_json_target_too_small_for_the_env_overlap_clamps_naming_the_values_in_effect(
+    monkeypatch, tmp_path, caplog
+):
+    got = _effective(monkeypatch, tmp_path, {"chunk_target_size": 1000}, CHUNK_TARGET_SIZE=1600, CHUNK_OVERLAP=600)
+    assert got == (1000, 499)
+    assert "chunk_overlap=600 is not under half of chunk_target_size=1000" in caplog.text
+    assert "chunk_target_size=1600" not in caplog.text, "a warning about a target that is not in effect"
+
+
+def test_get_settings_clamps_an_env_pair_when_there_is_no_config_json(monkeypatch, caplog):
+    from harbor_clerk import config as _config
+
+    for name in ("CHUNK_TARGET_SIZE", "NATIVE_CONFIG_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CHUNK_OVERLAP", "900")
+    monkeypatch.setattr(_config, "_settings", None)
+    s = _config.get_settings()
+    assert (s.chunk_target_size, s.chunk_overlap) == (1000, 499)
+    assert "chunk_overlap=900 is not under half of chunk_target_size=1000" in caplog.text

@@ -1233,6 +1233,35 @@ def test_deleted_file_hides_its_document_and_its_return_restores_it(sync_session
     assert (wf.status, doc.status, doc.pipeline_seq) == (WatchedFileStatus.active, "active", 0)
 
 
+def test_hiding_a_watched_document_moves_updated_at_and_restoring_it_does_not(sync_session, folder, tmp_path):
+    """#618: hiding (retire_watched_file) restarts the purge clock; restoring (restore_document) leaves it."""
+    from datetime import UTC, datetime
+
+    long_ago = datetime(2020, 1, 1, tzinfo=UTC)
+    f = tmp_path / "doc.txt"
+    f.write_text("body")
+    wf, doc = _index(sync_session, folder, f, "doc.txt")
+    doc.updated_at = long_ago
+    sync_session.commit()
+
+    f.unlink()
+    handle_event(sync_session, FileEvent(EventKind.deleted, folder.folder_id, "doc.txt", str(f)))
+    sync_session.commit()
+    sync_session.expire_all()
+    assert doc.status == "removed"
+    hidden_at = doc.updated_at
+    assert hidden_at > long_ago
+
+    doc.updated_at = long_ago
+    sync_session.commit()
+    f.write_text("body")
+    handle_event(sync_session, FileEvent(EventKind.created, folder.folder_id, "doc.txt", str(f)))
+    sync_session.commit()
+    sync_session.expire_all()
+    assert doc.status == "active"
+    assert doc.updated_at == long_ago
+
+
 def test_deleted_file_leaves_an_admin_deleted_document_deleted(sync_session, folder, tmp_path):
     f = tmp_path / "doc.txt"
     f.write_text("body")

@@ -585,7 +585,7 @@ def test_concurrent_runs_are_serialised_and_rewrite_once(alembic_cfg, sync_engin
             ).scalar()
             version = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
         assert rewrites == 2  # 0009 and 0011, once each
-        assert version == "0011_punctuation_fold"
+        assert version == "0012_restart_purge_clock"
         assert _index_state(sync_engine, HEAD_FOLD_INDEX)[0] is True
         # The second run polled: idle between tries (no open transaction), no lock wait, no snapshot.
         state, wait_type, _, _, xmin = second_while_waiting
@@ -996,3 +996,39 @@ def test_0011_fails_fast_when_chunks_is_held(alembic_cfg, sync_engine):
         blocker.close()
         command.upgrade(alembic_cfg, "head")
     assert _fts_expressions(sync_engine) == SEARCH_FOLD_EXPRESSIONS
+
+
+def test_0012_restarts_the_purge_clock_of_deleted_and_removed_documents(alembic_cfg, sync_engine):
+    """#618: a row deleted before the upgrade carries an old updated_at; the first purge run after
+    the upgrade must not hard-delete it at once. Active rows keep theirs."""
+    import uuid
+
+    command.upgrade(alembic_cfg, "head")
+    ids = {status: uuid.uuid4() for status in ("deleted", "removed", "active")}
+    try:
+        command.downgrade(alembic_cfg, "0011_punctuation_fold")
+        with sync_engine.begin() as conn:
+            for status, doc_id in ids.items():
+                conn.execute(
+                    text(
+                        "INSERT INTO documents (doc_id, title, status, sha256, pipeline_status, pipeline_seq, "
+                        "updated_at) VALUES (:doc_id, 't', :status, :sha, 'ready', 0, "
+                        "'2020-01-01 00:00:00+00')"
+                    ),
+                    {"doc_id": doc_id, "status": status, "sha": uuid.uuid4().bytes + uuid.uuid4().bytes},
+                )
+        command.upgrade(alembic_cfg, "head")
+        with sync_engine.connect() as conn:
+            rows = dict(
+                conn.execute(
+                    text(
+                        "SELECT status, updated_at > now() - interval '1 hour' FROM documents WHERE doc_id = ANY(:ids)"
+                    ),
+                    {"ids": list(ids.values())},
+                ).all()
+            )
+        assert rows == {"deleted": True, "removed": True, "active": False}
+    finally:
+        command.upgrade(alembic_cfg, "head")
+        with sync_engine.begin() as conn:
+            conn.execute(text("DELETE FROM documents WHERE doc_id = ANY(:ids)"), {"ids": list(ids.values())})

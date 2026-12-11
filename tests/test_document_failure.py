@@ -76,6 +76,7 @@ CASES: list[tuple[str, FailureFamily]] = [
     (describe_error(NoReadableSource("doc X is not a watched document and has no stored original")), UNREAD),
     ("RuntimeError: No source for doc 1234: missing", UNREAD),
     ("FileNotFoundError: [Errno 2] No such file or directory: '/data/originals/docs/x/a.pdf'", UNREAD),
+    ("StorageKeyRefused: storage key has an empty, '.' or '..' segment: 'originals/docs/x/..'", UNREAD),
     ("PermissionError: [Errno 13] Permission denied: '/Users/a/b.pdf'", UNREAD),
     # A 422 whose diagnostic refetch then timed out is still the file's fault.
     ("RuntimeError: Tika rejected file (422): rmeta refetch failed: ReadTimeout", UNREAD),

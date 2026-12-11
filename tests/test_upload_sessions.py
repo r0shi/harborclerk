@@ -538,3 +538,175 @@ async def test_confirm_refuses_new_version_of_a_document_whose_watched_file_is_r
         headers=auth_header(admin_token),
     )
     assert resp.status_code == 409
+
+
+# --- A stored name of `.` or `..` (#853) ---
+
+
+@pytest.mark.parametrize("stored_name", ["..", "."])
+async def test_confirm_of_a_dot_named_upload_stores_under_a_file_name(
+    client, db_session, admin_user, admin_token, stored_name
+):
+    """An upload whose recorded name is `.` or `..` (a legacy row) gets a key whose last segment is a file name."""
+    import uuid
+
+    from sqlalchemy import select, update
+
+    from harbor_clerk.models import Document, Upload
+    from harbor_clerk.storage import get_storage
+
+    content = f"dot-named upload {stored_name} 853".encode()
+    upload_id = await _pending_upload(client, admin_token, "dotted.txt", content)
+    await db_session.execute(
+        update(Upload).where(Upload.upload_id == uuid.UUID(upload_id)).values(original_filename=stored_name)
+    )
+    await db_session.commit()
+
+    resp = await client.post(
+        "/api/uploads/confirm",
+        json={"upload_id": upload_id, "action": "new_document"},
+        headers=auth_header(admin_token),
+    )
+    assert resp.status_code == 200, resp.text
+    doc_id = uuid.UUID(resp.json()["doc_id"])
+    db_session.expire_all()
+    doc = (await db_session.execute(select(Document).where(Document.doc_id == doc_id))).scalar_one()
+    assert doc.original_object_key == f"originals/docs/{doc_id}/file"
+    assert get_storage().get_object(doc.original_bucket, doc.original_object_key).read() == content
+
+
+# Every upload key builder goes through safe_object_name (#853). A `.`/`..` name
+# is refused by the extension check before the three direct-upload sites, so those
+# are pinned by its other rule: a `.partial-` name, which list_objects would hide.
+
+_PARTIAL_NAME = ".partial-notes.txt"
+
+
+async def _upload_row(db_session, upload_id: str):
+    import uuid
+
+    from sqlalchemy import select
+
+    from harbor_clerk.models import Upload
+
+    db_session.expire_all()
+    return (await db_session.execute(select(Upload).where(Upload.upload_id == uuid.UUID(upload_id)))).scalar_one()
+
+
+async def test_legacy_upload_stores_a_partial_prefixed_name_under_a_safe_name(
+    client, db_session, admin_user, admin_token
+):
+    resp = await client.post(
+        "/api/uploads",
+        files={"files": (_PARTIAL_NAME, io.BytesIO(b"legacy partial 853"), "text/plain")},
+        headers=auth_header(admin_token),
+    )
+    assert resp.status_code == 200, resp.text
+    [result] = resp.json()["files"]
+    upload = await _upload_row(db_session, result["upload_id"])
+    assert upload.minio_object_key.startswith("tmp/uploads/")
+    assert upload.minio_object_key.endswith("/_" + _PARTIAL_NAME)
+
+
+async def test_session_review_upload_stores_a_partial_prefixed_name_under_a_safe_name(
+    client, db_session, admin_user, admin_token
+):
+    upload_id = await _pending_upload(client, admin_token, _PARTIAL_NAME, b"review partial 853")
+    upload = await _upload_row(db_session, upload_id)
+    assert upload.minio_object_key.endswith("/_" + _PARTIAL_NAME)
+
+
+async def test_session_auto_confirm_upload_stores_a_partial_prefixed_name_under_a_safe_name(
+    client, db_session, admin_user, admin_token
+):
+    import uuid
+
+    from sqlalchemy import select
+
+    from harbor_clerk.models import Document
+
+    resp = await client.post(
+        "/api/uploads/sessions", json={"total_files": 1, "auto_confirm": True}, headers=auth_header(admin_token)
+    )
+    sid = resp.json()["session_id"]
+    resp = await client.post(
+        f"/api/uploads/sessions/{sid}/files",
+        files={"file": (_PARTIAL_NAME, io.BytesIO(b"auto partial 853"), "text/plain")},
+        headers=auth_header(admin_token),
+    )
+    assert resp.status_code == 200, resp.text
+    doc_id = uuid.UUID(resp.json()["doc_id"])
+    db_session.expire_all()
+    doc = (await db_session.execute(select(Document).where(Document.doc_id == doc_id))).scalar_one()
+    assert doc.original_object_key == f"originals/docs/{doc_id}/_{_PARTIAL_NAME}"
+    # The safe name is the key only; the document keeps the user's filename, as review-mode confirm does.
+    assert (doc.title, doc.canonical_filename) == (".partial-notes", _PARTIAL_NAME)
+
+
+async def test_confirm_new_version_of_a_dot_named_upload_stores_under_a_file_name(
+    client, db_session, admin_user, admin_token, tmp_path
+):
+    import uuid
+
+    from sqlalchemy import select, update
+
+    from harbor_clerk.models import Document, Upload
+    from harbor_clerk.storage import get_storage
+
+    doc = await _document(db_session, watched=False, tmp_path=tmp_path)
+    doc_id = doc.doc_id
+    content = b"dot-named new version 853"
+    upload_id = await _pending_upload(client, admin_token, "dotted.txt", content)
+    await db_session.execute(
+        update(Upload).where(Upload.upload_id == uuid.UUID(upload_id)).values(original_filename="..")
+    )
+    await db_session.commit()
+
+    resp = await client.post(
+        "/api/uploads/confirm",
+        json={"upload_id": upload_id, "action": "new_version", "existing_doc_id": str(doc_id)},
+        headers=auth_header(admin_token),
+    )
+    assert resp.status_code == 200, resp.text
+    db_session.expire_all()
+    after = (await db_session.execute(select(Document).where(Document.doc_id == doc_id))).scalar_one()
+    assert after.original_object_key == f"originals/docs/{doc_id}/file"
+    assert get_storage().get_object(after.original_bucket, after.original_object_key).read() == content
+
+
+@pytest.mark.parametrize("client_name", ["a/b/report.txt", "../../report.txt"])
+@pytest.mark.parametrize("mode", ["auto-confirm", "review-confirm"])
+async def test_a_client_name_with_directory_parts_names_the_document_by_the_file_alone(
+    client, db_session, admin_user, admin_token, client_name, mode
+):
+    """Both ways of creating a document from a session upload name it `report.txt`, as main's
+    auto-confirm did; the directory parts the client sent are not the document's name."""
+    import uuid
+
+    from sqlalchemy import select
+
+    from harbor_clerk.models import Document
+
+    content = f"{mode} {client_name}".encode()
+    if mode == "auto-confirm":
+        resp = await client.post(
+            "/api/uploads/sessions", json={"total_files": 1, "auto_confirm": True}, headers=auth_header(admin_token)
+        )
+        resp = await client.post(
+            f"/api/uploads/sessions/{resp.json()['session_id']}/files",
+            files={"file": (client_name, io.BytesIO(content), "text/plain")},
+            headers=auth_header(admin_token),
+        )
+    else:
+        upload_id = await _pending_upload(client, admin_token, client_name, content)
+        resp = await client.post(
+            "/api/uploads/confirm",
+            json={"upload_id": upload_id, "action": "new_document"},
+            headers=auth_header(admin_token),
+        )
+    assert resp.status_code == 200, resp.text
+    doc_id = uuid.UUID(resp.json()["doc_id"])
+    db_session.expire_all()
+    doc = (await db_session.execute(select(Document).where(Document.doc_id == doc_id))).scalar_one()
+    assert (doc.title, doc.canonical_filename) == ("report", "report.txt")
+    assert doc.original_object_key == f"originals/docs/{doc_id}/report.txt"

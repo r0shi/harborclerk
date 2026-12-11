@@ -2,14 +2,18 @@ import json
 import logging
 import os
 import tempfile
+import threading
+from contextlib import contextmanager
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
 
 
 STORAGE_BACKENDS = ("filesystem", "minio")
+
+CHUNK_TARGET_SIZE_DEFAULT = 1000
 
 
 class Settings(BaseSettings):
@@ -88,8 +92,14 @@ class Settings(BaseSettings):
     # Under both supervisors' 10 s SIGKILL so the requeue lands first.
     worker_shutdown_grace_seconds: int = Field(default=8)
 
-    # Chunking
-    chunk_target_size: int = Field(default=1000)
+    # Chunking. The overlap must be under half the target (#916): every chunk
+    # but the last is longer than half the target (`_split_text` ends one in the
+    # upper half of its window), so under that bound each chunk starts and ends
+    # after the one before; a larger overlap can put one wholly inside another.
+    # A value out of range is clamped with a warning, never refused, from the
+    # environment and config.json alike (`_clamp_chunk_overlap`): as with
+    # LLM_CONTEXT_TOKENS, a bad value must not crash-loop every service.
+    chunk_target_size: int = Field(default=CHUNK_TARGET_SIZE_DEFAULT)
     chunk_overlap: int = Field(default=150)
     # Most chunks one document may produce, whatever its source, before it is
     # failed as too large instead of feeding the embedder for an hour (#619).
@@ -236,6 +246,20 @@ class Settings(BaseSettings):
         )
         return 0
 
+    @model_validator(mode="after")
+    def _chunk_overlap_under_half_target(self) -> "Settings":
+        """Clamp the chunk settings into range (#916), unless the clamp is held.
+
+        Runs at construction and on every validated assignment. The pair must
+        be judged as it finally is: `get_settings` holds the clamp across the
+        environment and the config.json overlay (an env overlap that the
+        file's target makes valid is kept), and `_apply_to` across its
+        one-by-one assignments; each clamps once when it is done.
+        """
+        if not getattr(_chunk_clamp_held, "depth", 0):
+            _clamp_chunk_overlap(self)
+        return self
+
     @field_validator("public_url", "local_mcp_url")
     @classmethod
     def _strip_trailing_slash(cls, v: str) -> str:
@@ -254,6 +278,51 @@ class Settings(BaseSettings):
         return value
 
 
+# How many callers are holding the chunk clamp back on this thread (see
+# `Settings._chunk_overlap_under_half_target`). Thread-local: the refreshers
+# overlay from several threads.
+_chunk_clamp_held = threading.local()
+
+
+@contextmanager
+def _holding_chunk_clamp():
+    _chunk_clamp_held.depth = getattr(_chunk_clamp_held, "depth", 0) + 1
+    try:
+        yield
+    finally:
+        _chunk_clamp_held.depth -= 1
+
+
+def _clamp_chunk_overlap(settings: Settings) -> None:
+    """Bring chunk_target_size and chunk_overlap into range in place, logging each change (#916).
+
+    A target under 2 is the default (at 0 the splitter never advances; at 1 no
+    overlap is in range). A negative overlap is 0. An overlap of half the
+    target or more is ``target // 2 - 1``, the largest under the bound.
+    Assigned directly, not validated, so it never re-enters the validator.
+    """
+    target, overlap = settings.chunk_target_size, settings.chunk_overlap
+    if target < 2:
+        logger.warning("chunk_target_size=%d is under 2; using the default, %d", target, CHUNK_TARGET_SIZE_DEFAULT)
+        target = CHUNK_TARGET_SIZE_DEFAULT
+    if overlap < 0:
+        logger.warning("chunk_overlap=%d is negative; using 0", overlap)
+        overlap = 0
+    if overlap >= target // 2:
+        clamped = target // 2 - 1
+        logger.warning(
+            "chunk_overlap=%d is not under half of chunk_target_size=%d (a larger overlap can put one chunk "
+            "wholly inside another); using %d",
+            overlap,
+            target,
+            clamped,
+        )
+        overlap = clamped
+    if (target, overlap) != (settings.chunk_target_size, settings.chunk_overlap):
+        settings.__dict__["chunk_target_size"] = target
+        settings.__dict__["chunk_overlap"] = overlap
+
+
 _settings: Settings | None = None
 
 
@@ -269,8 +338,10 @@ def get_settings() -> Settings:
         # observer), so one of them would silently get env-only values.
         global _context_tokens_rejected
         _context_tokens_rejected = False
-        settings = Settings()
-        _apply_to(settings)
+        with _holding_chunk_clamp():
+            settings = Settings()
+            _apply_to(settings)
+        _clamp_chunk_overlap(settings)  # once, on the pair in effect after the overlay
         _check_compose_context(settings)
         configured_model_id = settings.llm_model_id
         _apply_model_file(settings)
@@ -538,6 +609,12 @@ def _apply_to(settings: Settings, only: set[str] | None = None) -> None:
     if not data:
         return
 
+    with _holding_chunk_clamp():
+        _assign_overlay(settings, data, only)
+    _clamp_chunk_overlap(settings)  # the pair in effect now; idempotent under get_settings' own
+
+
+def _assign_overlay(settings: Settings, data: dict, only: set[str] | None) -> None:
     for key, value in data.items():
         if only is not None and key not in only:
             continue

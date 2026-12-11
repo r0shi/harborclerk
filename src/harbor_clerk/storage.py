@@ -15,6 +15,47 @@ logger = logging.getLogger(__name__)
 # Temporary files of FilesystemBackend.put_new_object; never listed as objects.
 PARTIAL_PREFIX = ".partial-"
 
+# Segments that do not name a file of their own: empty (a leading, doubled or
+# trailing `/`), `.` and `..` (#853).
+_NON_FILE_SEGMENTS = frozenset({"", ".", ".."})
+
+
+def is_safe_key(key: str) -> bool:
+    """A key the filesystem backend maps to a file inside the bucket directory: the one rule.
+
+    No empty segment between slashes (which also refuses the empty key and a
+    leading, doubled or trailing `/`), and no `.` or `..` segment. Only `/`
+    separates segments; a backslash is an ordinary character. Used by
+    `FilesystemBackend._path`, by every key builder (through
+    `safe_object_name`) and by the MinIO copy tool.
+    """
+    return all(part not in _NON_FILE_SEGMENTS for part in key.split("/"))
+
+
+def safe_object_name(name: str | None, fallback: str = "file") -> str:
+    """The last path component of ``name``, usable as a storage key's final segment.
+
+    Every key ends in a name from outside (an upload's filename, a mail
+    attachment's). ``os.path.basename`` drops any directory part but leaves
+    ``.`` and ``..``, which would make the key name a directory; those, and an
+    empty result, become ``fallback`` (#853). A name starting with
+    ``PARTIAL_PREFIX`` gets a leading ``_``: such a file is an unfinished
+    write to `list_objects` and `remove_partials`, which would hide or delete it.
+    """
+    base = os.path.basename(name or "")
+    if not is_safe_key(base):
+        return fallback
+    return "_" + base if base.startswith(PARTIAL_PREFIX) else base
+
+
+class StorageKeyRefused(FileNotFoundError, ValueError):
+    """A key `FilesystemBackend._path` refuses: it names no object (#853).
+
+    A FileNotFoundError, as a missing object is, so a stage that reads it fails
+    "unreadable" (`document_failure`), and a ValueError for the callers that
+    catch the refusal as one.
+    """
+
 
 class StorageResponse:
     """Wrapper providing a consistent interface for retrieved objects."""
@@ -162,7 +203,31 @@ class FilesystemBackend(StorageBackend):
         self._base = Path(settings.storage_path).expanduser()
 
     def _path(self, bucket: str, key: str) -> Path:
-        return self._base / bucket / key
+        """The file for ``key``, which must lie strictly inside the bucket directory, lexically.
+
+        Buckets and keys are written by the server, but both are checked here
+        too (#853). Both must pass `is_safe_key`: no empty, ``.`` or ``..``
+        segment, so neither can be absolute. A bucket may have several segments
+        (``MINIO_BUCKET=harbor/originals`` is a nested directory, as it always
+        was). The normalised path must then lie under the bucket directory.
+        Raises `StorageKeyRefused` (a FileNotFoundError and a ValueError) for a
+        refused key, ValueError for a refused bucket.
+
+        Lexical, not resolved: a symlink inside the bucket is followed, as it
+        always was, so a subdirectory moved to another volume and linked back
+        keeps working. What a symlink in storage points at is the operator's
+        choice; no key can name a path outside the bucket by itself.
+        """
+        if not is_safe_key(bucket):
+            raise ValueError(f"storage bucket has an empty, '.' or '..' segment: {bucket!r}")
+        if not is_safe_key(key):
+            raise StorageKeyRefused(f"storage key has an empty, '.' or '..' segment: {key!r}")
+        root = self._base / bucket
+        path = root / key
+        normalised, normal_root = os.path.normpath(path), os.path.normpath(root)
+        if normalised == normal_root or not Path(normalised).is_relative_to(normal_root):
+            raise StorageKeyRefused(f"storage key lies outside its bucket: {key!r}")
+        return path
 
     def put_object(
         self,
@@ -239,7 +304,10 @@ class FilesystemBackend(StorageBackend):
         return removed
 
     def object_exists(self, bucket: str, key: str) -> bool:
-        return self._path(bucket, key).is_file()
+        try:
+            return self._path(bucket, key).is_file()
+        except ValueError:
+            return False  # a key `_path` refuses names no object
 
     def location(self, bucket: str) -> str:
         return str((self._base / bucket).resolve())

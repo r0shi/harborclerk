@@ -619,6 +619,12 @@ def _record_embed_unavailable_job(
     now = datetime.now(UTC)
     session = get_sync_session()
     try:
+        # The document row before the job row (pipeline.DOC_BEFORE_JOB_LOCK_ORDER): a
+        # sibling's _mark_stage_done holds it across its given-up check, so a give-up
+        # landing in between waits for that commit and then writes `error` over it (#865).
+        doc = session.execute(
+            select(Document).where(Document.doc_id == doc_id).with_for_update(key_share=True)
+        ).scalar_one_or_none()
         job = session.execute(
             select(IngestionJob)
             .where(
@@ -659,7 +665,6 @@ def _record_embed_unavailable_job(
             job.metrics = metrics
             job.finished_at = now
             job.heartbeat_at = None
-            doc = session.execute(select(Document).where(Document.doc_id == doc_id)).scalar_one_or_none()
             if doc is not None and doc.pipeline_seq == pipeline_seq:
                 doc.pipeline_status = PipelineStatus.error
                 doc.error = final
@@ -876,6 +881,12 @@ def _record_job_failure(
     """
     session = get_sync_session()
     try:
+        # The document row before the job row (pipeline.DOC_BEFORE_JOB_LOCK_ORDER).
+        # A background stage never writes the document, so it takes no document lock.
+        doc_query = select(Document).where(Document.doc_id == doc_id)
+        if stage not in _BACKGROUND_STAGES:
+            doc_query = doc_query.with_for_update(key_share=True)
+        doc = session.execute(doc_query).scalar_one_or_none()
         job = session.execute(
             select(IngestionJob).where(
                 IngestionJob.doc_id == doc_id,
@@ -915,7 +926,6 @@ def _record_job_failure(
         # summary couldn't be produced. enqueue_stage + mark_stage_done
         # already enforce this for the success path; the error path
         # missed the memo when PR #327 moved summarize to background.
-        doc = session.execute(select(Document).where(Document.doc_id == doc_id)).scalar_one_or_none()
         if doc and doc.pipeline_seq == pipeline_seq and stage not in _BACKGROUND_STAGES:
             doc.pipeline_status = PipelineStatus.error
             doc.error = error_msg
