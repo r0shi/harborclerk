@@ -10,7 +10,10 @@ from harbor_clerk.models.base import Base, created_at, updated_at, uuid_pk
 from harbor_clerk.models.enums import PipelineStatus
 
 # The statuses the purge clock counts from: a change into one moves updated_at (#618).
-PURGE_CLOCK_STATUSES = frozenset({"deleted", "removed"})
+# Only ``deleted``: /system/purge-run hard-deletes a deleted row by updated_at, while a
+# ``removed`` (hidden) row is reaped by WatchedFile.removed_at, so a hide must not re-date it
+# (a hide then a restore, e.g. a sub-folder rename caught by move detection, would move it for good).
+PURGE_CLOCK_STATUSES = frozenset({"deleted"})
 
 
 class Document(Base):
@@ -92,13 +95,14 @@ class Document(Base):
 
     @validates("status")
     def _status_change_moves_updated_at(self, _key: str, value: str) -> str:
-        """A change of a stored row's ``status`` into ``deleted`` or ``removed`` moves ``updated_at`` (#618).
+        """A change of a stored row's ``status`` into ``deleted`` moves ``updated_at`` (#618).
 
         The 60-day purge (``/system/purge-run``) reads ``updated_at`` as the time
-        of a soft delete, so a delete or a hide must restart it. A restore
-        (``deleted`` or ``removed`` back to ``active``: a mail relabel, a watched
-        file returning) does not move it: the purge does not need it, and it
-        would list long-unchanged documents as the newest. Every ORM write of
+        of a soft delete, so a delete must restart it. A hide (``removed``: the
+        watcher's reaper counts from ``WatchedFile.removed_at``) and a restore
+        (back to ``active``: a mail relabel, a watched file returning) do not
+        move it: the purge does not need it, and it would list long-unchanged
+        documents as the newest. Every ORM write of
         ``status`` (DELETE route, mail label lifecycle, watcher hide/restore)
         passes through here, so none can skip it. Not a column
         ``onupdate``: that would also move it on every pipeline write and on
@@ -109,11 +113,11 @@ class Document(Base):
         Judged against the status as last flushed (attribute history, no SQL):
         a new object (constructor kwargs) is left alone, a write of the status
         the row already has is no change, and a status that was never loaded
-        counts as changed. A change into ``deleted`` or ``removed`` replaces any
+        counts as changed. A change into ``deleted`` replaces any
         ``updated_at`` written earlier in the same unit of work.
 
         A later write in the same flush that is not itself a change into
-        ``deleted`` or ``removed`` (back to the old status, or on to ``active``:
+        ``deleted`` (back to the old status, or on to ``active`` or ``removed``:
         ``removed``, ``deleted``, ``active`` is a restore) undoes this hook's own
         bump: ``updated_at`` returns to the value last loaded or
         flushed, not to one written by hand before the first status write (the

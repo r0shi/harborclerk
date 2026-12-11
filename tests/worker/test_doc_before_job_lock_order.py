@@ -12,17 +12,18 @@ uploads, jobs) takes KEY SHARE on it and must not wait for these.
 """
 
 import asyncio
+import hashlib
 import re
 import threading
 from contextlib import contextmanager
 
 import pytest
-from sqlalchemy import event, select, text
+from sqlalchemy import event, func, select, text
 from sqlalchemy.exc import OperationalError
 
 from harbor_clerk.db_sync import get_sync_engine, get_sync_session
 from harbor_clerk.models import Document, IngestionJob
-from harbor_clerk.models.enums import JobStage, JobStatus
+from harbor_clerk.models.enums import JobStage, JobStatus, PipelineStatus
 from harbor_clerk.worker.pipeline import EMBED_RETRY_MAX_ATTEMPTS, EMBED_RETRY_REASON
 from tests.conftest import auth_header
 from tests.worker.test_given_up_stage_is_terminal import _doc_in_fan_out, _jobs, wait_until_blocked_or_done
@@ -179,6 +180,57 @@ async def test_a_queue_clear_leaves_a_job_queued_after_it_took_its_locks(
     late_jobs, late_doc = _jobs(late)
     assert late_jobs[JobStage.finalize].status == JobStatus.queued
     assert late_doc.error is None
+
+
+@pytest.mark.asyncio
+async def test_a_queue_clear_sends_its_locked_ids_as_one_parameter(client, db_session, admin_user, admin_token):
+    """The clear is the emergency stop for a large backlog: an expanding IN over the locked ids sends one
+    bind parameter per id, and asyncpg refuses more than 32767. Every statement's parameter count must not
+    grow with the backlog; a few hundred documents show it without the cost of 32768."""
+    backlog = 400
+    names = [f"backlog-{n}" for n in range(backlog)]
+    docs = [
+        Document(
+            title=name,
+            canonical_filename=f"{name}.txt",
+            status="active",
+            sha256=hashlib.sha256(name.encode()).digest(),
+            pipeline_status=PipelineStatus.embedding,
+            mime_type="text/plain",
+            needs_ocr=False,
+        )
+        for name in names
+    ]
+    db_session.add_all(docs)
+    await db_session.flush()
+    db_session.add_all([IngestionJob(doc_id=d.doc_id, stage=JobStage.embed, status=JobStatus.queued) for d in docs])
+    await db_session.commit()
+    doc_ids = [d.doc_id for d in docs]
+
+    widest: list[int] = []
+
+    def count(_conn, _cursor, statement, parameters, _context, executemany):
+        if "ingestion_jobs" in statement and not executemany:
+            widest.append(len(parameters) if parameters is not None else 0)
+
+    engine = db_session.bind.sync_engine
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        resp = await _settle(client.post("/api/system/clear-queue", headers=auth_header(admin_token)), timeout=60)
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+
+    assert resp is not None and resp.status_code == 200, resp and resp.text
+    assert resp.json()["cancelled"] == backlog
+    assert widest and max(widest) < 20, f"a statement on ingestion_jobs took {max(widest)} parameters"
+    session = get_sync_session()
+    try:
+        left = session.execute(
+            select(func.count()).where(IngestionJob.doc_id.in_(doc_ids), IngestionJob.status != JobStatus.error)
+        ).scalar()
+    finally:
+        session.close()
+    assert left == 0
 
 
 _DOCUMENT_ROW_LOCK = re.compile(r"\bFROM documents\b.*\bFOR (NO KEY )?UPDATE\b", re.S)
