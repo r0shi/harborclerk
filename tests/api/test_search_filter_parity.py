@@ -62,8 +62,11 @@ async def test_rest_search_forwards_metadata_filter_and_text_contains(monkeypatc
 
 
 async def test_rest_search_returns_422_for_invalid_filter(monkeypatch) -> None:
+    from harbor_clerk.error_text import ToolInputError
+
     async def fake_hybrid_search(*args, **kwargs):
-        raise ValueError("metadata_filter keys must be exactly 'namespace.key'")
+        # The authored refusal search.py raises (a ToolInputError): only that is a 422 with its text.
+        raise ToolInputError("metadata_filter keys must be exactly 'namespace.key'")
 
     monkeypatch.setattr(search_route, "hybrid_search", fake_hybrid_search)
 

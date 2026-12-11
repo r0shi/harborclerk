@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from harbor_clerk.config import get_settings
 from harbor_clerk.embedder_client import embed_texts_async
 from harbor_clerk.embedding_coverage import search_scope_coverage
+from harbor_clerk.error_text import ToolInputError
 from harbor_clerk.models import Chunk, Document, IngestionJob
 from harbor_clerk.models.enums import JobStage, JobStatus, PipelineStatus
 from harbor_clerk.passage_cap import cap_text, refuse_filter_past_cap
@@ -148,7 +149,7 @@ def _apply_email_metadata_filter(
     JSONB containment. This helper is called by both hybrid_search() and
     _query_documents_by_date() so the dispatch logic stays in one place.
 
-    Raises ValueError on unknown email.* keys.
+    Raises ToolInputError (a ValueError, written for the caller) on unknown email.* keys.
     """
     from sqlalchemy import false, func, or_
 
@@ -203,7 +204,7 @@ def _apply_email_metadata_filter(
         elif subkey == "message_id":
             doc_conditions.append(Document.email_message_id == value)
         else:
-            raise ValueError(
+            raise ToolInputError(
                 f"unknown email.* filter key: {path!r}. Recognized: "
                 f"email.from_address, email.from_name, email.from_name_contains, "
                 f"email.subject, email.subject_contains, email.to_addresses, "
@@ -237,18 +238,18 @@ def _apply_jsonb_metadata_filter(
     email.* keys and returns the remaining dict; this one consumes
     that remaining dict.
 
-    Raises ValueError on malformed keys (must be 'namespace.key', one
+    Raises ToolInputError (a ValueError) on malformed keys (must be 'namespace.key', one
     dot, two non-empty segments). Nested paths are not supported in v1.
     """
     for path, value in metadata_filter.items():
         if path.count(".") != 1:
-            raise ValueError(
+            raise ToolInputError(
                 f"metadata_filter keys must be exactly 'namespace.key' (one dot, two segments); "
                 f"got {path!r}. Nested paths are not supported in v1."
             )
         ns, _, key = path.partition(".")
         if not ns or not key:
-            raise ValueError(f"metadata_filter keys must have a non-empty namespace and key, got {path!r}")
+            raise ToolInputError(f"metadata_filter keys must have a non-empty namespace and key, got {path!r}")
         containment = Document.doc_metadata.op("@>")(func.cast({ns: {key: value}}, JSONB))
         if isinstance(value, str):
             existence = Document.doc_metadata[ns][key].op("?")(value)
@@ -291,7 +292,7 @@ def _parse_pipeline_status_filter(value: str | None) -> list[PipelineStatus]:
                 candidates = [PipelineStatus(raw_status)]
             except ValueError as exc:
                 allowed = ", ".join([s.value for s in PipelineStatus] + ["processing"])
-                raise ValueError(f"Invalid pipeline_status {raw_status!r}. Expected one of: {allowed}") from exc
+                raise ToolInputError(f"Invalid pipeline_status {raw_status!r}. Expected one of: {allowed}") from exc
         for status in candidates:
             if status not in seen:
                 seen.add(status)
@@ -327,7 +328,7 @@ def _summary_state_condition(summary_state: str) -> Any:
         return _current_job_exists(stage=JobStage.summarize, statuses=(JobStatus.error,))
     if summary_state == "pending":
         return _current_job_exists(stage=JobStage.summarize, statuses=(JobStatus.queued, JobStatus.running))
-    raise ValueError("Invalid summary_state. Expected one of: has, missing, failed, pending")
+    raise ToolInputError("Invalid summary_state. Expected one of: has, missing, failed, pending")
 
 
 def _status_cleanup_condition() -> Any:
@@ -381,7 +382,7 @@ def _job_issue_condition(job_issue: str) -> Any:
     if job_issue == "status_cleanup":
         return status_cleanup
 
-    raise ValueError(
+    raise ToolInputError(
         "Invalid job_issue. Expected one of: any_issue, failed_job, ocr_failed, entity_skipped, "
         "summary_failed, summary_blocked, summary_pending, status_cleanup"
     )
@@ -404,8 +405,14 @@ def _apply_document_state_filters(
         doc_conditions.append(_summary_state_condition(summary_state))
 
     if job_stage or job_status:
-        stage = JobStage(job_stage) if job_stage else None
-        statuses_tuple = (JobStatus(job_status),) if job_status else ()
+        try:
+            stage = JobStage(job_stage) if job_stage else None
+            statuses_tuple = (JobStatus(job_status),) if job_status else ()
+        except ValueError:
+            raise ToolInputError(
+                f"Invalid job_stage {job_stage!r} or job_status {job_status!r}. Expected a stage of: "
+                f"{', '.join(s.value for s in JobStage)}; a status of: {', '.join(s.value for s in JobStatus)}"
+            ) from None
         doc_conditions.append(_current_job_exists(stage=stage, statuses=statuses_tuple))
 
     if job_issue:
@@ -460,7 +467,7 @@ async def hybrid_search(
     """
 
     if doc_id is not None and doc_ids is not None:
-        raise ValueError("Cannot specify both doc_id and doc_ids")
+        raise ToolInputError("Cannot specify both doc_id and doc_ids")
     refuse_filter_past_cap(metadata_filter, key_snippet_cap)
 
     # --- Scope filters ---
@@ -840,11 +847,11 @@ async def find_all(
     """
     _VALID_SORTS = {"relevance", "date_desc", "date_asc"}
     if sort_by not in _VALID_SORTS:
-        raise ValueError(f"sort_by must be one of {sorted(_VALID_SORTS)}, got {sort_by!r}")
+        raise ToolInputError(f"sort_by must be one of {sorted(_VALID_SORTS)}, got {sort_by!r}")
 
     _VALID_PRESENTATIONS = {"brief", "full"}
     if presentation not in _VALID_PRESENTATIONS:
-        raise ValueError(f"presentation must be one of {sorted(_VALID_PRESENTATIONS)}, got {presentation!r}")
+        raise ToolInputError(f"presentation must be one of {sorted(_VALID_PRESENTATIONS)}, got {presentation!r}")
 
     # internal_k uses the ORIGINAL max_results so total_matches stays accurate
     # even when the return slice is clamped by presentation="full".

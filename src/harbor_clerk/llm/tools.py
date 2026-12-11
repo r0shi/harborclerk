@@ -16,13 +16,17 @@ here:
 """
 
 import copy
+import functools
 import json
 import logging
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated
+
+from pydantic import TypeAdapter, ValidationError
 
 from harbor_clerk.api.scope import UserScope
-from harbor_clerk.error_text import describe_error, message_or_type
+from harbor_clerk.error_text import ToolInputError, message_or_type, public_error
+from harbor_clerk.log_setup import log_safe
 
 if TYPE_CHECKING:
     from harbor_clerk.llm.models import ModelInfo
@@ -875,7 +879,13 @@ async def execute_tool(
         return json.dumps({"error": f"Unknown tool: {name}"})
 
     mcp_func_name, arg_mapper = entry
-    mapped_args = arg_mapper(arguments)
+    try:
+        mapped_args = _prepare_arguments(name, mcp_func_name, arg_mapper, arguments)
+    except ToolInputError as e:
+        # The model's arguments, refused before the call in words naming the argument, as an MCP caller is told:
+        # the model reads it and can correct the call.
+        logger.info("Tool arguments refused: %s - %s", name, log_safe(message_or_type(e)))
+        return json.dumps({"error": message_or_type(e)})
 
     # Set MCP auth context so the tool function sees the chat user
     token = None
@@ -888,8 +898,12 @@ async def execute_tool(
         import harbor_clerk.mcp_server as mcp_mod
 
         func = getattr(mcp_mod, mcp_func_name)
+        # The arguments were validated above, so a TypeError raised inside a tool is an unexpected error, below.
         return await func(**mapped_args)
     except PermissionError as e:
+        if e.errno is not None:
+            # An OS permission error (EACCES) quotes the path it was refused: not authored, below.
+            return json.dumps({"error": public_error(e, what=f"Tool {name}", log=logger, traceback=True)})
         logger.warning("Tool permission error: %s - %s", name, e)
         # Authored, user-facing strings ("Not authenticated", "Admin access
         # required"), so the class name is noise — the same distinction
@@ -897,12 +911,104 @@ async def execute_tool(
         # dedicated branch exists precisely because these differ from the
         # unexpected exceptions below.
         return json.dumps({"error": message_or_type(e)})
+    except ToolInputError as e:
+        # A refusal of the call's input, written for the caller (an unknown sort_by, a malformed metadata_filter
+        # key): the model reads it and can correct the call. Any other ValueError is unexpected, below.
+        logger.info("Tool input refused: %s - %s", name, log_safe(message_or_type(e)))
+        return json.dumps({"error": message_or_type(e)})
     except Exception as e:
-        logger.exception("Tool execution error: %s", name)
-        return json.dumps({"error": describe_error(e)})
+        # Exception text is for the log, not a response (CWE-209, CodeQL alert 1): this string is streamed to the
+        # browser as the tool_result's raw_result, stored as the tool row and read by the model. A database error
+        # carries its statement, an OSError its path. The result carries a stable code and the reference to the log
+        # line with the detail and the traceback.
+        return json.dumps({"error": public_error(e, what=f"Tool {name}", log=logger, traceback=True)})
     finally:
         if token is not None:
             _mcp_principal.reset(token)
+
+
+def _arg_metadata(mcp_func_name: str):
+    """The FastMCP metadata (argument model) of an MCP tool, or None for a function not registered as one."""
+    from harbor_clerk.mcp_server import mcp
+
+    tool = mcp._tool_manager.get_tool(mcp_func_name)
+    return tool.fn_metadata if tool is not None else None
+
+
+def _validation_problem(exc: ValidationError) -> str:
+    """Each refused argument by name with pydantic's reason ("n: Input should be a valid integer"), as an MCP
+    caller's validation error names them, without the input echo."""
+    parts = []
+    for err in exc.errors(include_url=False, include_input=False):
+        where = ".".join(str(part) for part in err.get("loc", ())) or "arguments"
+        parts.append(f"{where}: {err.get('msg', 'invalid value')}")
+    return "; ".join(parts) or "the arguments do not match the tool's parameters"
+
+
+def _coerce_raw(metadata, arguments: dict) -> tuple[dict, dict[str, str]]:
+    """The model's arguments with each one the MCP tool also takes, under the same name, validated by that field's
+    type: a number sent as a string ("3") becomes 3, as FastMCP coerces it for an MCP caller, before a mapper
+    computes with it. A value the type refuses is left as sent (a mapper may accept it on purpose, such as research's
+    comma-separated ``queries``) and its problem is returned for the case the mapper then fails on it. A null the
+    field does not take is dropped, so the default applies."""
+    if metadata is None:
+        return arguments, {}
+    fields = metadata.arg_model.model_fields
+    known = {k: v for k, v in arguments.items() if k in fields}
+    pre_parsed = metadata.pre_parse_json(known)
+    coerced = dict(arguments)
+    problems: dict[str, str] = {}
+    for key, value in pre_parsed.items():
+        try:
+            coerced[key] = _field_adapter(metadata.arg_model, key).validate_python(value)
+        except ValidationError as exc:
+            if value is None:
+                # An explicit null for an argument that takes none (small models send them for optional ones):
+                # left out, so the mapper's or the tool's default applies, as it did before validation.
+                del coerced[key]
+                continue
+            problems[key] = _validation_problem(exc).removeprefix("arguments: ")
+    return coerced, problems
+
+
+@functools.cache
+def _field_adapter(arg_model, field: str) -> TypeAdapter:
+    info = arg_model.model_fields[field]
+    return TypeAdapter(Annotated[info.annotation, *info.metadata] if info.metadata else info.annotation)
+
+
+def _prepare_arguments(name: str, mcp_func_name: str, arg_mapper, arguments) -> dict:
+    """The keyword arguments for the MCP function: the model's arguments mapped and then validated against the
+    tool's FastMCP argument model, so the chat and research path refuses or coerces a value as the MCP surface
+    does. Raises ToolInputError naming the argument at fault."""
+    if not isinstance(arguments, dict):
+        raise ToolInputError(f"Invalid arguments for {name}: the arguments must be a JSON object")
+    metadata = _arg_metadata(mcp_func_name)
+    coerced, raw_problems = _coerce_raw(metadata, arguments)
+    try:
+        mapped = arg_mapper(coerced)
+    except KeyError as exc:
+        raise ToolInputError(f"Invalid arguments for {name}: missing {exc.args[0] if exc.args else 'an argument'}")
+    except Exception:
+        # The mappers read only the model's arguments, so a failure is the call's fault: named by the argument the
+        # tool's own type refused when there is one. Raised out of here it dropped the chat stream.
+        logger.info("Tool arguments not mappable: %s", name, exc_info=True)
+        if raw_problems:
+            problem = "; ".join(f"{k}: {v}" for k, v in raw_problems.items())
+            raise ToolInputError(f"Invalid arguments for {name}: {problem}") from None
+        raise ToolInputError(f"Invalid arguments for {name}: check its parameters and their types") from None
+    if metadata is None:
+        return mapped
+    fields = metadata.arg_model.model_fields
+    unexpected = [k for k in mapped if k not in fields]
+    if unexpected:
+        raise ToolInputError(f"Invalid arguments for {name}: not accepted: {', '.join(unexpected)}")
+    try:
+        validated = metadata.arg_model.model_validate(metadata.pre_parse_json(mapped))
+    except ValidationError as exc:
+        raise ToolInputError(f"Invalid arguments for {name}: {_validation_problem(exc)}") from None
+    # Only the arguments the mapper set, so the function's own defaults apply to the rest.
+    return {k: getattr(validated, k) for k in mapped}
 
 
 _KEYWORD_ONLY_SUFFIX = " (keyword-only: semantic search unavailable)"
