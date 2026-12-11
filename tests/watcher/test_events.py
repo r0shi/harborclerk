@@ -1233,8 +1233,8 @@ def test_deleted_file_hides_its_document_and_its_return_restores_it(sync_session
     assert (wf.status, doc.status, doc.pipeline_seq) == (WatchedFileStatus.active, "active", 0)
 
 
-def test_hiding_and_restoring_a_watched_document_moves_updated_at(sync_session, folder, tmp_path):
-    """#618: the watcher's status writes (retire_watched_file, restore_document) move updated_at."""
+def test_hiding_a_watched_document_moves_updated_at_and_restoring_it_does_not(sync_session, folder, tmp_path):
+    """#618: hiding (retire_watched_file) restarts the purge clock; restoring (restore_document) leaves it."""
     from datetime import UTC, datetime
 
     long_ago = datetime(2020, 1, 1, tzinfo=UTC)
@@ -1259,7 +1259,7 @@ def test_hiding_and_restoring_a_watched_document_moves_updated_at(sync_session, 
     sync_session.commit()
     sync_session.expire_all()
     assert doc.status == "active"
-    assert doc.updated_at > long_ago
+    assert doc.updated_at == long_ago
 
 
 def test_deleted_file_leaves_an_admin_deleted_document_deleted(sync_session, folder, tmp_path):

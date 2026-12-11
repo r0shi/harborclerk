@@ -3,7 +3,7 @@
 Until #618 a change of ``documents.status`` left ``updated_at`` where it was, and the legacy ``.eml``
 metadata backfill could set it to the message's send date. ``/system/purge-run`` hard-deletes a
 ``deleted`` document whose ``updated_at`` is more than 60 days old, reading ``updated_at`` as the
-time of the delete; from #618 on, every status change moves it. A row deleted (or ``removed``)
+time of the delete; from #618 on, every change into ``deleted`` or ``removed`` moves it. A row deleted (or ``removed``)
 before the upgrade still carries whatever ``updated_at`` it had, often far in the past, so the first
 purge run after the upgrade would hard-delete it at once, however recently it was deleted.
 

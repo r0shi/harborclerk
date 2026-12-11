@@ -9,6 +9,9 @@ from sqlalchemy.orm.base import NO_VALUE
 from harbor_clerk.models.base import Base, created_at, updated_at, uuid_pk
 from harbor_clerk.models.enums import PipelineStatus
 
+# The statuses the purge clock counts from: a change into one moves updated_at (#618).
+PURGE_CLOCK_STATUSES = frozenset({"deleted", "removed"})
+
 
 class Document(Base):
     __tablename__ = "documents"
@@ -89,12 +92,15 @@ class Document(Base):
 
     @validates("status")
     def _status_change_moves_updated_at(self, _key: str, value: str) -> str:
-        """A change of ``status`` on a stored row also moves ``updated_at`` (#618).
+        """A change of a stored row's ``status`` into ``deleted`` or ``removed`` moves ``updated_at`` (#618).
 
-        ``updated_at`` is the row's "something happened" signal, and the 60-day
-        purge (``/system/purge-run``) reads it as the time of a soft delete. Every
-        ORM write of ``status`` (DELETE route, mail label lifecycle, watcher
-        hide/restore) passes through here, so none can skip it. Not a column
+        The 60-day purge (``/system/purge-run``) reads ``updated_at`` as the time
+        of a soft delete, so a delete or a hide must restart it. A restore
+        (``deleted`` or ``removed`` back to ``active``: a mail relabel, a watched
+        file returning) does not move it: the purge does not need it, and it
+        would list long-unchanged documents as the newest. Every ORM write of
+        ``status`` (DELETE route, mail label lifecycle, watcher hide/restore)
+        passes through here, so none can skip it. Not a column
         ``onupdate``: that would also move it on every pipeline write and on
         topic assignment, and an email's ``updated_at`` is pinned to its send
         date until something happens to the row. A bulk ``update()`` or raw SQL
@@ -103,8 +109,8 @@ class Document(Base):
         Judged against the status as last flushed (attribute history, no SQL):
         a new object (constructor kwargs) is left alone, a write of the status
         the row already has is no change, and a status that was never loaded
-        counts as changed. A change replaces any ``updated_at`` written earlier
-        in the same unit of work.
+        counts as changed. A change into ``deleted`` or ``removed`` replaces any
+        ``updated_at`` written earlier in the same unit of work.
 
         A write back before the next flush (``deleted`` then ``active``) undoes
         this hook's own bump: ``updated_at`` returns to the value last loaded or
@@ -112,20 +118,24 @@ class Document(Base):
         bump already replaced it). One written by hand after the bump is kept.
         With ``updated_at`` not loaded (expired, or never read) there is nothing
         to return to, and the bump stays. A flush between the two writes (any
-        query autoflushes, so in async code usually) makes the write back a
-        change of its own, and ``updated_at`` moves though the status ends
-        where it started.
+        query autoflushes, so in async code usually) keeps the bump: the write
+        back is then a restore, which leaves ``updated_at`` alone, so it has
+        moved though the status ends where it started.
         """
         state = inspect(self)
         if not state.has_identity:
             return value
         history = state.attrs.status.history
         committed = (history.deleted or history.unchanged or [NO_VALUE])[0]
-        if committed is NO_VALUE or committed != value:
+        if (committed is NO_VALUE or committed != value) and value in PURGE_CLOCK_STATUSES:
             stamp = datetime.now(UTC)
             self.updated_at = stamp
             self._status_bump = stamp
-        elif (stamp := getattr(self, "_status_bump", None)) is not None and self.__dict__.get("updated_at") is stamp:
+        elif (
+            committed == value
+            and (stamp := getattr(self, "_status_bump", None)) is not None
+            and self.__dict__.get("updated_at") is stamp
+        ):
             before = state.attrs.updated_at.history.deleted
             if before:
                 self.updated_at = before[0]

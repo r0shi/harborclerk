@@ -215,7 +215,8 @@ async def test_soft_delete_moves_updated_at(db_session, watched_label):
         assert doc.updated_at > _LONG_AGO
 
 
-async def test_restore_moves_updated_at(db_session, watched_label):
+async def test_restore_keeps_updated_at(db_session, watched_label):
+    """A relabel restores old mail; it must not list it as the newest (#618 bumps only into deleted)."""
     email_doc, attachment = await _email_with_attachment(
         db_session, watched_label, status="deleted", msg_status="active", tag=b"\x62"
     )
@@ -226,4 +227,4 @@ async def test_restore_moves_updated_at(db_session, watched_label):
     for doc in (email_doc, attachment):
         await db_session.refresh(doc)
         assert doc.status == "active"
-        assert doc.updated_at > _LONG_AGO
+        assert doc.updated_at == _LONG_AGO

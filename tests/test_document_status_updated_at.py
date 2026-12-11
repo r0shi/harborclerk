@@ -1,4 +1,4 @@
-"""#618: a write of `documents.status` moves `updated_at`.
+"""#618: a change of `documents.status` into `deleted` or `removed` moves `updated_at`; a restore does not.
 
 The watcher and mail lifecycle paths are covered beside their own tests
 (`tests/watcher/test_events.py`, `tests/mail/test_document_lifecycle.py`).
@@ -8,6 +8,7 @@ import hashlib
 import uuid
 from datetime import UTC, datetime
 
+import pytest
 from sqlalchemy import select
 
 from harbor_clerk.models import Document
@@ -121,6 +122,28 @@ async def test_a_round_trip_keeps_an_updated_at_set_by_hand_in_between(db_sessio
     doc.status = "active"
     await db_session.commit()
     assert (await _reloaded(db_session, doc.doc_id)).updated_at == pinned
+
+
+@pytest.mark.parametrize("hidden", ["deleted", "removed"])
+async def test_a_restore_keeps_updated_at(db_session, hidden):
+    """Back to active from a delete or a hide: the purge does not need it, and "recent" lists would
+    show long-unchanged documents as the newest."""
+    doc = await _stored_document(db_session, status=hidden)
+    doc = await _reloaded(db_session, doc.doc_id)
+    doc.status = "active"
+    await db_session.commit()
+    after = await _reloaded(db_session, doc.doc_id)
+    assert (after.status, after.updated_at) == ("active", LONG_AGO)
+
+
+async def test_deleting_a_hidden_document_moves_updated_at(db_session):
+    """removed to deleted is a change into a purge-clock status: the clock restarts at the delete."""
+    doc = await _stored_document(db_session, status="removed")
+    doc = await _reloaded(db_session, doc.doc_id)
+    doc.status = "deleted"
+    await db_session.commit()
+    after = await _reloaded(db_session, doc.doc_id)
+    assert (after.status, after.updated_at > LONG_AGO) == ("deleted", True)
 
 
 async def test_a_change_after_a_round_trip_still_moves_updated_at(db_session):
