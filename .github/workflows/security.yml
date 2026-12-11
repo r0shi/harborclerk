@@ -59,39 +59,42 @@ jobs:
           done
           exit $failed
 
-      - name: Pin npm for the audit
-        # Node 22 bundles whatever npm it shipped with; the audit's behaviour
-        # (bulk advisory endpoint first, the retiring legacy "quick" endpoint as
-        # its fallback) depends on that version, so it is stated here (#669).
-        # A current npm 11, published more than 7 days before it was pinned (the
-        # cooldown .github/dependabot.yml applies everywhere else).
-        run: npm install -g npm@11.21.3 && npm --version
-
       - name: npm audit (high/critical)
         run: |
           cd frontend
+          # Installed with Node 22's bundled npm, exactly as ci.yml's frontend job
+          # installs it, so an install difference cannot turn this job red.
           npm ci
+          # The audit itself runs a stated npm (#669): its behaviour (the bulk
+          # advisory endpoint first, the retiring legacy "quick" endpoint as the
+          # fallback) depends on the npm version, and Node 22 bundles whatever it
+          # shipped with. A current npm 11, published more than 7 days before it
+          # was pinned (the cooldown .github/dependabot.yml applies elsewhere).
+          # The pin lives in this run: string, where Dependabot never looks:
+          # bump it by hand.
+          audit_npm=npm@11.21.3
+          npx --yes "$audit_npm" --version || true
           # npm audit exits non-zero for two different reasons: a high/critical
           # advisory, which must fail this job, and a request the advisory
           # endpoint refused or dropped (the legacy endpoint's brownouts failed
-          # unrelated PRs, #669), which says nothing about this tree. --json
-          # tells them apart: only a completed audit prints a report
-          # (auditReportVersion + metadata.vulnerabilities); a refused request
-          # prints the HTTP error instead. An advisory fails on the first
-          # attempt; only a run with no report is retried, once.
+          # unrelated PRs), which says nothing about this tree. --json tells them
+          # apart: only a completed audit prints a report (auditReportVersion +
+          # metadata.vulnerabilities); a refused request prints the HTTP error
+          # instead. A report decides on its advisories alone, whatever the exit
+          # code, on the first attempt; only a run with no report is retried, once.
           report=/tmp/npm-audit.json
           attempt() {
             local rc=0
-            npm audit --audit-level=high --json > "$report" 2> /tmp/npm-audit.err || rc=$?
+            npx --yes "$audit_npm" audit --audit-level=high --json > "$report" 2> /tmp/npm-audit.err || rc=$?
             if jq -e 'has("auditReportVersion") and (.metadata.vulnerabilities | type == "object")' "$report" > /dev/null 2>&1; then
               jq -r '.vulnerabilities[] | "  [\(.severity)] \(.name) \(.range)"' "$report"
               total=$(jq '.metadata.vulnerabilities.total // 0' "$report")
               blocking=$(jq '(.metadata.vulnerabilities.high // 0) + (.metadata.vulnerabilities.critical // 0)' "$report")
-              echo "npm audit: $total advisory(ies) total, $blocking high/critical"
+              echo "npm audit (exit $rc): $total advisory(ies) total, $blocking high/critical"
               if [ "$blocking" -ne 0 ]; then return 1; fi
-              if [ "$rc" -eq 0 ]; then return 0; fi
+              return 0
             fi
-            echo "npm audit exited $rc without a usable report:"
+            echo "npm audit exited $rc without a report:"
             cat /tmp/npm-audit.err
             head -c 4000 "$report"; echo
             return 2
