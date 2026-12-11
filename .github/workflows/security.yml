@@ -59,8 +59,58 @@ jobs:
           done
           exit $failed
 
+      - name: Pin npm for the audit
+        # Node 22 bundles whatever npm it shipped with; the audit's behaviour
+        # (bulk advisory endpoint first, the retiring legacy "quick" endpoint as
+        # its fallback) depends on that version, so it is stated here (#669).
+        # A current npm 11, published more than 7 days before it was pinned (the
+        # cooldown .github/dependabot.yml applies everywhere else).
+        run: npm install -g npm@11.21.3 && npm --version
+
       - name: npm audit (high/critical)
-        run: cd frontend && npm ci && npm audit --audit-level=high
+        run: |
+          cd frontend
+          npm ci
+          # npm audit exits non-zero for two different reasons: a high/critical
+          # advisory, which must fail this job, and a request the advisory
+          # endpoint refused or dropped (the legacy endpoint's brownouts failed
+          # unrelated PRs, #669), which says nothing about this tree. --json
+          # tells them apart: only a completed audit prints a report
+          # (auditReportVersion + metadata.vulnerabilities); a refused request
+          # prints the HTTP error instead. An advisory fails on the first
+          # attempt; only a run with no report is retried, once.
+          report=/tmp/npm-audit.json
+          attempt() {
+            local rc=0
+            npm audit --audit-level=high --json > "$report" 2> /tmp/npm-audit.err || rc=$?
+            if jq -e 'has("auditReportVersion") and (.metadata.vulnerabilities | type == "object")' "$report" > /dev/null 2>&1; then
+              jq -r '.vulnerabilities[] | "  [\(.severity)] \(.name) \(.range)"' "$report"
+              total=$(jq '.metadata.vulnerabilities.total // 0' "$report")
+              blocking=$(jq '(.metadata.vulnerabilities.high // 0) + (.metadata.vulnerabilities.critical // 0)' "$report")
+              echo "npm audit: $total advisory(ies) total, $blocking high/critical"
+              if [ "$blocking" -ne 0 ]; then return 1; fi
+              if [ "$rc" -eq 0 ]; then return 0; fi
+            fi
+            echo "npm audit exited $rc without a usable report:"
+            cat /tmp/npm-audit.err
+            head -c 4000 "$report"; echo
+            return 2
+          }
+          for try in 1 2; do
+            status=0
+            attempt || status=$?
+            if [ "$status" -eq 0 ]; then exit 0; fi
+            if [ "$status" -eq 1 ]; then
+              echo "::error::npm audit found high/critical advisories in frontend/package-lock.json; upgrade the affected package(s)"
+              exit 1
+            fi
+            if [ "$try" -eq 1 ]; then
+              echo "::warning::npm audit failed without producing a report (not an advisory); retrying once in 30 s"
+              sleep 30
+            fi
+          done
+          echo "::error::npm audit failed twice without producing a report; the advisory endpoint may be down"
+          exit 1
 
   container-scan:
     runs-on: ubuntu-latest
