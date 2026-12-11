@@ -15,6 +15,22 @@ logger = logging.getLogger(__name__)
 # Temporary files of FilesystemBackend.put_new_object; never listed as objects.
 PARTIAL_PREFIX = ".partial-"
 
+# Names that are not a file of their own: a key segment equal to one names a
+# directory (the segment's own or its parent), never an object (#853).
+_DOT_NAMES = frozenset({"", ".", ".."})
+
+
+def safe_object_name(name: str | None, fallback: str = "file") -> str:
+    """The last path component of ``name``, usable as a storage key's final segment.
+
+    Every key ends in a name from outside (an upload's filename, a mail
+    attachment's). ``os.path.basename`` drops any directory part, but leaves
+    ``.`` and ``..``, which would make the key name a directory; those, and an
+    empty result, become ``fallback`` (#853).
+    """
+    base = os.path.basename(name or "")
+    return fallback if base in _DOT_NAMES else base
+
 
 class StorageResponse:
     """Wrapper providing a consistent interface for retrieved objects."""
@@ -162,7 +178,22 @@ class FilesystemBackend(StorageBackend):
         self._base = Path(settings.storage_path).expanduser()
 
     def _path(self, bucket: str, key: str) -> Path:
-        return self._base / bucket / key
+        """The file for ``key``, which must lie strictly inside the bucket directory.
+
+        Keys are built by the server, but a key is checked here too (#853): one
+        with a `.` or `..` segment is refused outright, and the resolved path
+        must stay under the resolved bucket root, so neither a dot segment nor
+        an absolute key nor a symlink can reach outside storage. Raises
+        ValueError otherwise.
+        """
+        if any(part in (".", "..") for part in key.split("/")):
+            raise ValueError(f"storage key has a '.' or '..' segment: {key!r}")
+        root = (self._base / bucket).resolve()
+        path = self._base / bucket / key
+        resolved = path.resolve()
+        if resolved == root or not resolved.is_relative_to(root):
+            raise ValueError(f"storage key resolves outside its bucket: {key!r}")
+        return path
 
     def put_object(
         self,

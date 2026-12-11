@@ -427,3 +427,63 @@ def test_get_storage_refuses_an_unvalidated_unknown_backend(fresh_storage, monke
     monkeypatch.setattr(storage_mod, "_storage", None)
     with pytest.raises(ValueError, match="filesystem or minio"):
         storage_mod.get_storage()
+
+
+# --- Key containment (#853) ---
+
+
+@pytest.mark.parametrize("key", ["originals/doc/..", "originals/doc/.", "..", ".", "originals/../x"])
+def test_fs_path_refuses_a_dot_segment(fs_backend, key):
+    fs_backend.ensure_bucket("b")
+    with pytest.raises(ValueError, match="segment"):
+        fs_backend.put_object("b", key, io.BytesIO(b"x"), 1)
+
+
+def test_fs_path_refuses_the_bucket_root_itself(fs_backend):
+    fs_backend.ensure_bucket("b")
+    with pytest.raises(ValueError, match="outside"):
+        fs_backend.get_object("b", "")
+
+
+def test_fs_path_refuses_an_absolute_key(fs_backend, tmp_path):
+    fs_backend.ensure_bucket("b")
+    with pytest.raises(ValueError, match="outside"):
+        fs_backend.get_object("b", str(tmp_path / "elsewhere.txt"))
+
+
+def test_fs_path_refuses_a_key_through_a_symlink_out_of_the_bucket(fs_backend, tmp_path):
+    fs_backend.ensure_bucket("b")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tmp_path / "b" / "link").symlink_to(outside)
+    with pytest.raises(ValueError, match="outside"):
+        fs_backend.put_object("b", "link/file.txt", io.BytesIO(b"x"), 1)
+    assert not (outside / "file.txt").exists()
+
+
+def test_fs_path_admits_a_dotted_name_that_is_not_a_dot_segment(fs_backend):
+    fs_backend.ensure_bucket("b")
+    for key in ["a/...eml", "a/..eml", "a/.hidden", "a/b..c"]:
+        fs_backend.put_object("b", key, io.BytesIO(b"x"), 1)
+        assert fs_backend.get_object("b", key).read() == b"x"
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("report.pdf", "report.pdf"),
+        ("dir/report.pdf", "report.pdf"),
+        ("..", "file"),
+        (".", "file"),
+        ("", "file"),
+        (None, "file"),
+        ("dir/..", "file"),
+        ("dir/", "file"),
+        ("...", "..."),
+        (".hidden", ".hidden"),
+    ],
+)
+def test_safe_object_name(name, expected):
+    from harbor_clerk.storage import safe_object_name
+
+    assert safe_object_name(name) == expected

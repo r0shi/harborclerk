@@ -92,6 +92,39 @@ async def test_create_email_document_persists_metadata(db_session, watched_label
     assert doc.original_object_key.endswith(".eml")
 
 
+@pytest.mark.parametrize("name", ["..", "."])
+async def test_create_attachment_documents_stores_a_dot_named_attachment_under_a_file_name(
+    db_session, watched_label, name
+):
+    """An attachment named `.` or `..` would make its key name a directory (#853)."""
+    from harbor_clerk.storage import get_storage
+
+    parent = Document(
+        title="Parent email",
+        canonical_filename="parent.eml",
+        sha256=b"\x02" * 32,
+        pipeline_status=PipelineStatus.queued,
+        mime_type="message/rfc822",
+        email_message_id="<dot@example.com>",
+        email_label_path=watched_label.label_path,
+    )
+    db_session.add(parent)
+    await db_session.flush()
+    parsed = EmailParseResult(
+        message_id="<dot@example.com>",
+        subject="Parent email",
+        from_address="alice@example.com",
+        from_name="Alice",
+        date_sent=datetime(2026, 4, 30, tzinfo=UTC),
+        attachments=[AttachmentSpec(filename=name, mime_type="text/plain", content=b"dot-named attachment")],
+    )
+
+    [doc] = await create_attachment_documents(db_session, parsed=parsed, parent_doc=parent, label=watched_label)
+
+    assert doc.original_object_key == f"originals/{doc.doc_id}/untitled"
+    assert get_storage().get_object(doc.original_bucket, doc.original_object_key).read() == b"dot-named attachment"
+
+
 async def test_create_attachment_documents_links_to_parent(db_session, watched_label):
     # Set up parent email Document
     parent = Document(

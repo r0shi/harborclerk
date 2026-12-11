@@ -538,3 +538,38 @@ async def test_confirm_refuses_new_version_of_a_document_whose_watched_file_is_r
         headers=auth_header(admin_token),
     )
     assert resp.status_code == 409
+
+
+# --- A stored name of `.` or `..` (#853) ---
+
+
+@pytest.mark.parametrize("stored_name", ["..", "."])
+async def test_confirm_of_a_dot_named_upload_stores_under_a_file_name(
+    client, db_session, admin_user, admin_token, stored_name
+):
+    """An upload whose recorded name is `.` or `..` (a legacy row) gets a key whose last segment is a file name."""
+    import uuid
+
+    from sqlalchemy import select, update
+
+    from harbor_clerk.models import Document, Upload
+    from harbor_clerk.storage import get_storage
+
+    content = f"dot-named upload {stored_name} 853".encode()
+    upload_id = await _pending_upload(client, admin_token, "dotted.txt", content)
+    await db_session.execute(
+        update(Upload).where(Upload.upload_id == uuid.UUID(upload_id)).values(original_filename=stored_name)
+    )
+    await db_session.commit()
+
+    resp = await client.post(
+        "/api/uploads/confirm",
+        json={"upload_id": upload_id, "action": "new_document"},
+        headers=auth_header(admin_token),
+    )
+    assert resp.status_code == 200, resp.text
+    doc_id = uuid.UUID(resp.json()["doc_id"])
+    db_session.expire_all()
+    doc = (await db_session.execute(select(Document).where(Document.doc_id == doc_id))).scalar_one()
+    assert doc.original_object_key == f"originals/docs/{doc_id}/file"
+    assert get_storage().get_object(doc.original_bucket, doc.original_object_key).read() == content

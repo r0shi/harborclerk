@@ -237,12 +237,13 @@ def sanitize_subject_for_filename(subject: str) -> str:
     - Replaces path separators (/ and \\) and control characters with `_`.
     - Truncates to 200 chars (filesystem limits + sanity).
     - Preserves Unicode (storage backends handle UTF-8 paths fine).
-    - Empty or whitespace-only input → 'untitled'.
+    - Empty or whitespace-only input → 'untitled', and so is `.` or `..`,
+      which as a key's last segment would name a directory (#853).
     """
     if not subject or not subject.strip():
         return "untitled"
     # Replace path separators and any control char (0x00-0x1F)
     cleaned = re.sub(r"[/\\\x00-\x1f]", "_", subject)
     # Collapse runs of whitespace into single spaces
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned[:200] if cleaned else "untitled"
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()[:200]
+    return cleaned if cleaned not in ("", ".", "..") else "untitled"

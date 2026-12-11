@@ -5,7 +5,6 @@ import hashlib
 import io
 import logging
 import mimetypes
-import os
 import uuid
 from datetime import UTC, datetime
 
@@ -35,7 +34,7 @@ from harbor_clerk.file_types import ALLOWED_EXTENSIONS, is_excalidraw
 from harbor_clerk.log_setup import log_safe
 from harbor_clerk.models import Document, Upload, UploadSession
 from harbor_clerk.models.enums import PipelineStatus
-from harbor_clerk.storage import get_storage
+from harbor_clerk.storage import get_storage, safe_object_name
 from harbor_clerk.watched_source import watched_state_async
 from harbor_clerk.worker.pipeline import queue_extract_for_current_pipeline, reset_and_queue_extract_for_doc
 
@@ -143,7 +142,7 @@ async def upload_files(
             continue
 
         # Store at temp key — sanitize filename to prevent path traversal
-        safe_name = os.path.basename(file.filename or "file") or "file"
+        safe_name = safe_object_name(file.filename)
         temp_key = f"tmp/uploads/{uuid.uuid4()}/{safe_name}"
         content = b"".join(chunks)
         storage = get_storage()
@@ -215,7 +214,7 @@ async def _confirm_single(
     if action == "new_document":
         filename = upload.original_filename
         title = filename.rsplit(".", 1)[0] if "." in filename else filename
-        safe_name = os.path.basename(filename) or "file"
+        safe_name = safe_object_name(filename)
         # Allocate canonical storage key
         new_doc_id = uuid.uuid4()
         canonical_key = f"originals/docs/{new_doc_id}/{safe_name}"
@@ -273,7 +272,7 @@ async def _confirm_single(
                 detail="This document is read in place from a watched folder; edit the file instead.",
             )
 
-        safe_name = os.path.basename(upload.original_filename) or "file"
+        safe_name = safe_object_name(upload.original_filename)
         canonical_key = f"originals/docs/{doc_id}/{safe_name}"
         storage = get_storage()
         loop = asyncio.get_running_loop()
@@ -565,7 +564,7 @@ async def upload_file_to_session(
 
     if us.auto_confirm:
         # Auto-confirm: create Document directly with all content fields
-        safe_name = os.path.basename(fname) or "file"
+        safe_name = safe_object_name(fname)
         title = safe_name.rsplit(".", 1)[0] if "." in safe_name else safe_name
         new_doc_id = uuid.uuid4()
         canonical_key = f"originals/docs/{new_doc_id}/{safe_name}"
@@ -630,7 +629,7 @@ async def upload_file_to_session(
         )
     else:
         # Review mode: store to temp location
-        safe_name = os.path.basename(fname) or "file"
+        safe_name = safe_object_name(fname)
         temp_key = f"tmp/uploads/{uuid.uuid4()}/{safe_name}"
         content = b"".join(chunks)
         storage = get_storage()
