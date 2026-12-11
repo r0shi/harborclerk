@@ -32,7 +32,7 @@ from harbor_clerk.models.audit_log import AuditLog
 from tests.conftest import auth_header
 
 _SYNC_DSN = os.environ["DATABASE_URL"].replace("+asyncpg", "")
-HEAD = "0011_punctuation_fold"
+HEAD = "0012_restart_purge_clock"
 
 
 @pytest.fixture(autouse=True)
