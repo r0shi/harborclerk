@@ -587,8 +587,9 @@ async def _query_documents_by_date(
     Each row is (Document, effective_date, date_source_label). Caller is
     responsible for shaping the response.
 
-    Raises ValueError on invalid `date_field`, unparseable `after`/`before`,
-    or invalid `metadata_filter` keys.
+    Raises ``ToolInputError`` (a ValueError, written for the caller) on an invalid `direction` or
+    `date_field`, an unparseable `after`/`before`, or invalid `metadata_filter` keys; ``documents_by_date``
+    returns its message. Any other ValueError (asyncpg's ``DataError`` is one) propagates.
     """
     if direction not in ("earliest", "latest"):
         raise ToolInputError(f"direction must be 'earliest' or 'latest'; got {direction!r}")

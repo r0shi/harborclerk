@@ -149,7 +149,7 @@ def _apply_email_metadata_filter(
     JSONB containment. This helper is called by both hybrid_search() and
     _query_documents_by_date() so the dispatch logic stays in one place.
 
-    Raises ValueError on unknown email.* keys.
+    Raises ToolInputError (a ValueError, written for the caller) on unknown email.* keys.
     """
     from sqlalchemy import false, func, or_
 
@@ -238,7 +238,7 @@ def _apply_jsonb_metadata_filter(
     email.* keys and returns the remaining dict; this one consumes
     that remaining dict.
 
-    Raises ValueError on malformed keys (must be 'namespace.key', one
+    Raises ToolInputError (a ValueError) on malformed keys (must be 'namespace.key', one
     dot, two non-empty segments). Nested paths are not supported in v1.
     """
     for path, value in metadata_filter.items():

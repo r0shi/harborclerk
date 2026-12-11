@@ -481,3 +481,191 @@ async def test_rest_find_all_answers_422_only_for_an_authored_input_error(monkey
     else:
         with pytest.raises(_DataErrorLike):
             await search_route.search_find_all(request, principal=principal, session=object())
+
+
+# --- review round: ids, arguments, pass-through, OS permission errors ---
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "message"),
+    [
+        pytest.param(
+            "read_passages", {"chunk_ids": ["not-a-uuid"]}, "chunk_ids is not a valid id: 'not-a-uuid'", id="read"
+        ),
+        pytest.param("expand_context", {"chunk_id": "abc123"}, "chunk_id is not a valid id: 'abc123'", id="expand"),
+        pytest.param(
+            "search_documents",
+            {"query": "x", "doc_id": "Lease agreement"},
+            "doc_id is not a valid id: 'Lease agreement'",
+            id="search",
+        ),
+        pytest.param(
+            "get_document", {"doc_id": "Lease agreement"}, "doc_id is not a valid id: 'Lease agreement'", id="get"
+        ),
+        pytest.param(
+            "read_passages", {"chunk_ids": "a single id"}, "chunk_ids must be a list of chunk ids", id="not-a-list"
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_malformed_id_reaches_the_model_as_a_correctable_message(caplog, tool, arguments, message):
+    """A model passing a title or a cut chunk id is told which argument is not an id (it was a bare ``uuid.UUID``
+    ValueError, which the tools now report only as a reference), and nothing is logged as a server fault."""
+    from harbor_clerk.llm.tools import execute_tool
+
+    with caplog.at_level(logging.ERROR):
+        result = await execute_tool(tool, arguments, uuid.uuid4())
+    assert json.loads(result)["error"] == message
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+@pytest.mark.asyncio
+async def test_a_long_malformed_id_is_quoted_cut():
+    from harbor_clerk.llm.tools import execute_tool
+
+    result = json.loads(await execute_tool("get_document", {"doc_id": "x" * 500}, uuid.uuid4()))["error"]
+    assert result == "doc_id is not a valid id: '" + "x" * 60 + "…'"
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_id_over_mcp_keeps_its_message():
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    from harbor_clerk.mcp_server import _mcp_principal, mcp
+
+    token = _mcp_principal.set(Principal(type="user", id=uuid.uuid4(), role="admin"))
+    try:
+        with pytest.raises(ToolError) as raised:
+            await mcp.call_tool("kb_read_passages", {"chunk_ids": ["nope"]})
+    finally:
+        _mcp_principal.reset(token)
+    assert str(raised.value) == "Error executing tool kb_read_passages: chunk_ids is not a valid id: 'nope'"
+
+
+@pytest.mark.asyncio
+async def test_a_missing_required_argument_is_an_answer_not_a_dropped_stream():
+    """The mappers read the model's arguments: ``read_passages`` without ``chunk_ids`` raised a KeyError outside the
+    handler, out of the chat generator."""
+    from harbor_clerk.llm.tools import execute_tool
+
+    result = json.loads(await execute_tool("read_passages", {}, uuid.uuid4()))["error"]
+    assert result.startswith("Invalid arguments for read_passages")
+
+
+@pytest.mark.asyncio
+async def test_arguments_the_tool_does_not_take_are_refused_before_the_call(monkeypatch):
+    from harbor_clerk.llm.tools import execute_tool
+
+    called = []
+
+    async def narrow_kb_search(query: str) -> str:
+        called.append(query)
+        return "{}"
+
+    monkeypatch.setattr("harbor_clerk.mcp_server.kb_search", narrow_kb_search)
+    result = json.loads(await execute_tool("search_documents", {"query": "x"}, uuid.uuid4()))["error"]
+    assert result.startswith("Invalid arguments for search_documents: not accepted: ") and not called
+
+
+@pytest.mark.asyncio
+async def test_a_type_error_inside_a_tool_is_still_unexpected(monkeypatch, caplog):
+    from harbor_clerk.llm.tools import execute_tool
+
+    async def broken(**_kwargs):
+        raise TypeError(f"unsupported operand in {SECRET}")
+
+    monkeypatch.setattr("harbor_clerk.mcp_server.kb_search", broken)
+    with caplog.at_level(logging.ERROR, logger="harbor_clerk.llm.tools"):
+        result = await execute_tool("search_documents", {"query": "x"}, uuid.uuid4())
+    assert SECRET not in result
+    match = REF.match(json.loads(result)["error"])
+    assert match, result
+    _logged_under(caplog, match.group(1))
+
+
+@pytest.mark.asyncio
+async def test_an_mcp_argument_validation_error_keeps_its_message():
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    from harbor_clerk.mcp_server import _mcp_principal, mcp
+
+    token = _mcp_principal.set(Principal(type="user", id=uuid.uuid4(), role="admin"))
+    try:
+        with pytest.raises(ToolError) as raised:
+            await mcp.call_tool("kb_search", {"query": "x", "k": "abc"})
+    finally:
+        _mcp_principal.reset(token)
+    assert "validation error for kb_searchArguments" in str(raised.value) and "(ref " not in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_an_mcp_tool_keeps_a_tool_error_it_raised(raising_mcp_tool):
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    from harbor_clerk.mcp_server import mcp
+
+    name, box = raising_mcp_tool
+    box["exc"] = ToolError("written for the agent")
+    with pytest.raises(ToolError) as raised:
+        await mcp.call_tool(name, {})
+    assert str(raised.value) == f"Error executing tool {name}: written for the agent"
+
+
+def test_an_unknown_job_stage_or_status_is_an_authored_input_error():
+    from harbor_clerk.error_text import ToolInputError
+    from harbor_clerk.search import _apply_document_state_filters
+
+    with pytest.raises(ToolInputError, match="Invalid job_stage 'bogus'"):
+        _apply_document_state_filters([], job_stage="bogus")
+    with pytest.raises(ToolInputError, match="job_status 'bogus'"):
+        _apply_document_state_filters([], job_status="bogus")
+
+
+def _os_permission_error() -> PermissionError:
+    return PermissionError(13, "Permission denied", SECRET)
+
+
+@pytest.mark.asyncio
+async def test_execute_tool_reports_an_os_permission_error_as_a_reference(monkeypatch, caplog):
+    """A PermissionError with an errno is the OS refusing a file, and quotes its path: not an authored message."""
+    from harbor_clerk.llm.tools import execute_tool
+
+    async def refused(**_kwargs):
+        raise _os_permission_error()
+
+    monkeypatch.setattr("harbor_clerk.mcp_server.kb_search", refused)
+    with caplog.at_level(logging.ERROR, logger="harbor_clerk.llm.tools"):
+        result = await execute_tool("search_documents", {"query": "x"}, uuid.uuid4())
+    assert SECRET not in result
+    match = REF.match(json.loads(result)["error"])
+    assert match, result
+    _logged_under(caplog, match.group(1))
+
+
+@pytest.mark.asyncio
+async def test_execute_tool_keeps_an_authored_permission_error(monkeypatch):
+    from harbor_clerk.llm.tools import execute_tool
+
+    async def refused(**_kwargs):
+        raise PermissionError("Admin access required")
+
+    monkeypatch.setattr("harbor_clerk.mcp_server.kb_search", refused)
+    result = await execute_tool("search_documents", {"query": "x"}, uuid.uuid4())
+    assert json.loads(result)["error"] == "Admin access required"
+
+
+@pytest.mark.asyncio
+async def test_an_mcp_tool_reports_an_os_permission_error_as_a_reference(raising_mcp_tool, caplog):
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    from harbor_clerk.mcp_server import mcp
+
+    name, box = raising_mcp_tool
+    box["exc"] = _os_permission_error()
+    with caplog.at_level(logging.ERROR, logger="harbor_clerk.mcp_server"), pytest.raises(ToolError) as raised:
+        await mcp.call_tool(name, {})
+    text = str(raised.value)
+    assert SECRET not in text
+    match = re.fullmatch(rf"Error executing tool {name}: failed \(ref ([0-9a-f]{{8}})\)", text)
+    assert match, text
+    _logged_under(caplog, match.group(1))

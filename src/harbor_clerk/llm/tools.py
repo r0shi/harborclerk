@@ -16,6 +16,7 @@ here:
 """
 
 import copy
+import inspect
 import json
 import logging
 import uuid
@@ -876,7 +877,15 @@ async def execute_tool(
         return json.dumps({"error": f"Unknown tool: {name}"})
 
     mcp_func_name, arg_mapper = entry
-    mapped_args = arg_mapper(arguments)
+    try:
+        mapped_args = arg_mapper(arguments) if isinstance(arguments, dict) else None
+    except Exception:
+        # The mappers read only the model's arguments: a required one missing (KeyError) or of the wrong type
+        # (int("abc")) is the call's fault. Raised here it escaped the generator and dropped the chat stream.
+        logger.info("Tool arguments not mappable: %s", name, exc_info=True)
+        mapped_args = None
+    if mapped_args is None:
+        return json.dumps({"error": f"Invalid arguments for {name}: check its required parameters and their types."})
 
     # Set MCP auth context so the tool function sees the chat user
     token = None
@@ -889,8 +898,15 @@ async def execute_tool(
         import harbor_clerk.mcp_server as mcp_mod
 
         func = getattr(mcp_mod, mcp_func_name)
+        problem = _argument_problem(func, mapped_args)
+        if problem:
+            # Checked before the call, so a TypeError raised inside a tool is still an unexpected error, below.
+            raise ToolInputError(f"Invalid arguments for {name}: {problem}")
         return await func(**mapped_args)
     except PermissionError as e:
+        if e.errno is not None:
+            # An OS permission error (EACCES) quotes the path it was refused: not authored, below.
+            return json.dumps({"error": public_error(e, what=f"Tool {name}", log=logger, traceback=True)})
         logger.warning("Tool permission error: %s - %s", name, e)
         # Authored, user-facing strings ("Not authenticated", "Admin access
         # required"), so the class name is noise — the same distinction
@@ -912,6 +928,31 @@ async def execute_tool(
     finally:
         if token is not None:
             _mcp_principal.reset(token)
+
+
+def _argument_problem(func, mapped_args: dict) -> str | None:
+    """What is wrong with calling ``func(**mapped_args)``, from its signature (an argument missing, or one it does
+    not take), or None. Built from the names, not from the binding's exception."""
+    signature = inspect.signature(func)
+    try:
+        signature.bind(**mapped_args)
+    except TypeError:
+        params = signature.parameters
+        missing = [
+            n
+            for n, p in params.items()
+            if p.default is inspect.Parameter.empty
+            and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            and n not in mapped_args
+        ]
+        unexpected = [k for k in mapped_args if k not in params]
+        parts = []
+        if missing:
+            parts.append("missing " + ", ".join(missing))
+        if unexpected:
+            parts.append("not accepted: " + ", ".join(unexpected))
+        return "; ".join(parts) or "the arguments do not match the tool's parameters"
+    return None
 
 
 _KEYWORD_ONLY_SUFFIX = " (keyword-only: semantic search unavailable)"
