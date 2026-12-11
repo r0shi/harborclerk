@@ -326,6 +326,34 @@ class _FakeHC:
         return httpx.Response(201 if path == "/api/setup" else 202)
 
 
+class _TokenHC(_FakeHC):
+    """A fresh stack whose setup answers with tokens, as the real /api/setup does."""
+
+    TOKEN = "eyJsmoke-token-must-not-be-printed"
+
+    def request(self, method, path, **kw):
+        self.calls.append((method, path))
+        if path == "/api/setup":
+            return httpx.Response(201, json={"access_token": self.TOKEN, "refresh_token": self.TOKEN})
+        return httpx.Response(202)
+
+    def login(self, email, password):
+        return {"access_token": self.TOKEN}
+
+    def me(self):
+        return {"role": "admin"}
+
+
+def test_startup_never_prints_the_setup_tokens():
+    hc = _TokenHC()
+    out = io.StringIO()
+    with redirect_stdout(out):
+        smoke.area_startup(_run(hc))
+    text = out.getvalue() + json.dumps(smoke.results)
+    assert "PASS [startup] admin setup" in out.getvalue()
+    assert _TokenHC.TOKEN not in text
+
+
 @pytest.mark.parametrize("hc", [_FakeHC(health_build="dev"), _FakeHC(needs_setup=False)])
 def test_startup_refuses_another_instance_before_touching_it(hc):
     with pytest.raises(smoke.Refused):

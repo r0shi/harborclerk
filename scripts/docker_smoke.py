@@ -179,7 +179,10 @@ def area_startup(run: Run) -> None:
     if not hc.setup_status().get("needs_setup"):
         raise Refused(f"{run.base} already has users; the smoke only sets up a fresh stack")
     r = hc.request("POST", "/api/setup", json={"email": run.creds[0], "password": run.creds[1]})
-    if not check("startup", "admin setup", r.status_code == 201, f"HTTP {r.status_code} {r.text[:200]}"):
+    # A successful setup answers with the admin's tokens: never echo that body. A refusal's
+    # body is the reason, and carries no secret.
+    note = f"HTTP {r.status_code}" + ("" if r.status_code == 201 else f" {r.text[:200]}")
+    if not check("startup", "admin setup", r.status_code == 201, note):
         raise RuntimeError("cannot continue without the admin")
     hc.login(run.creds[0], run.creds[1])
     check("startup", "login + me", hc.me().get("role") == "admin")
